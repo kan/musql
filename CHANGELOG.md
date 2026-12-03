@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-04
+
 ### Added
 - Data タブでセルの値を書き換えられるようにした（#171）。主キーのあるテーブルで、セルをダブルクリックして編集し、右クリックで NULL や空文字にできる。行詳細の「編集」からは、行の全カラムをまとめて編集できる。変更したセルは背景色が変わり、「変更を保存」で UPDATE 文を確認してから、1 つのトランザクションで実行する
 
@@ -326,6 +328,7 @@
 - アプリ内自動更新（NSIS インストーラー + Ed25519 署名）
 - GitHub Actions CI/CD（cargo check + リリースビルド）
 
+[0.12.0]: https://github.com/kan/musql/releases/tag/v0.12.0
 [0.11.1]: https://github.com/kan/musql/releases/tag/v0.11.1
 [0.11.0]: https://github.com/kan/musql/releases/tag/v0.11.0
 [0.10.1]: https://github.com/kan/musql/releases/tag/v0.10.1
