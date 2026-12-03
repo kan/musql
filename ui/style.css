@@ -1451,6 +1451,56 @@ pre {
   margin: 0;
   font-size: 15px;
 }
+.row-detail-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  margin-right: 8px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+.row-detail-val.row-detail-editing {
+  max-height: none;
+  overflow: visible;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.row-detail-editor {
+  flex: 1;
+  box-sizing: border-box;
+  min-width: 0;
+  margin: 0;
+  padding: 5px 8px;
+  font: inherit;
+  color: var(--ink);
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  resize: vertical;
+}
+.row-detail-editor.monospace {
+  font-family: "Consolas", "Cascadia Code", monospace;
+}
+.row-detail-editor:disabled {
+  opacity: 0.5;
+}
+.row-detail-null {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-top: 6px;
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.row-detail-actions {
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--line);
+  margin: 0;
+  flex-shrink: 0;
+}
 .row-detail-close {
   background: transparent;
   color: var(--sub);

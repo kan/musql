@@ -592,24 +592,26 @@ async function fetchColumnMeta(tableName) {
   if (isPostgres()) {
     // The type's own name (text, bytea, int4, ...): what columnKind reads.
     const res = await runQuery(
-      "SELECT a.attname, t.typname, " + PG_PRIMARY_KEY + " " +
+      "SELECT a.attname, t.typname, " + PG_PRIMARY_KEY + ", " +
+      "COALESCE(to_jsonb(a) ->> 'attgenerated', '') <> '' OR COALESCE(to_jsonb(a) ->> 'attidentity', '') = 'a' " +
       "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid " +
       "WHERE a.attrelid = " + pgRegclass(tableName) + " AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
     );
-    return res.rows.map((r) => ({ name: r[0], dataType: (r[1] || "").toLowerCase(), columnKey: r[2] || "" }));
+    return res.rows.map((r) => ({ name: r[0], dataType: (r[1] || "").toLowerCase(), columnKey: r[2] || "", generated: r[3] === true || r[3] === "t" }));
   }
+  // A generated column is not in pragma_table_info (only in table_xinfo).
   if (isSqlite()) {
     const res = await runQuery("SELECT name, type, pk FROM pragma_table_info(" + sqlStringLiteral(tableName) + ") ORDER BY cid");
-    return res.rows.map((r) => ({ name: r[0], dataType: (r[1] || "").toLowerCase(), columnKey: Number(r[2]) > 0 ? "PRI" : "" }));
+    return res.rows.map((r) => ({ name: r[0], dataType: (r[1] || "").toLowerCase(), columnKey: Number(r[2]) > 0 ? "PRI" : "", generated: false }));
   }
   const res = await runQuery(
-    "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_KEY " +
+    "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_KEY, EXTRA " +
     "FROM INFORMATION_SCHEMA.COLUMNS " +
     "WHERE TABLE_SCHEMA = " + sqlStringLiteral(currentDb) + " " +
     "AND TABLE_NAME = " + sqlStringLiteral(tableName) + " " +
     "ORDER BY ORDINAL_POSITION"
   );
-  return res.rows.map((r) => ({ name: r[0], dataType: (r[1] || "").toLowerCase(), columnKey: r[2] || "" }));
+  return res.rows.map((r) => ({ name: r[0], dataType: (r[1] || "").toLowerCase(), columnKey: r[2] || "", generated: /GENERATED/i.test(r[3] || "") }));
 }
 
 const MYSQL_BLOB_TYPES = ["blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary"];
@@ -669,8 +671,17 @@ async function tableHasTransactions(tableName) {
 function sqlValueLiteral(value, original) {
   if (value === null) return "NULL";
   const trimmed = value.trim();
-  if (typeof original === "number" && /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(trimmed)) return trimmed;
+  if (isNumericValue(original) && /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(trimmed)) return trimmed;
   return sqlStringLiteral(value);
+}
+
+// Whether a value read from the server is a number: a JS number, or a SQLite integer past
+// 2^53, which Rust sends as its digits (`sqlite_client`'s `value_to_json`). Such a value is
+// written back bare: a column with no type affinity does not turn '9007199254740993' into
+// the integer, so a string literal would not match it.
+function isNumericValue(value) {
+  if (typeof value === "number") return true;
+  return isSqlite() && typeof value === "string" && /^-?\d+$/.test(value) && !Number.isSafeInteger(Number(value));
 }
 
 // A text column cut to its first 200 characters, keeping its name.
@@ -1500,8 +1511,7 @@ const tabManager = {
     if (idx === -1) return;
 
     const tab = this.tabs[idx];
-    // A tab with something to lose (a Data view's unsaved changes, #171) may say no.
-    if (tab.confirmClose && !tab.confirmClose()) return;
+    if (!this.confirmDrop([tab])) return;
 
     // A SQLite or PostgreSQL tab keeps a connection of its own (a PostgreSQL one is a
     // server process): stop what it runs and let it go. MySQL's tabs share a pool, and a
@@ -1554,9 +1564,18 @@ const tabManager = {
     Object.keys(closedDrafts).forEach((k) => delete closedDrafts[k]);
   },
 
-  // Whether every tab may go (`confirmClose`), before `removeAll`.
+  // Whether `tabs` may go: a tab with something to lose (a Data view's unsaved changes,
+  // #171: `hasChanges` / `dropChanges`) makes it ask, once for them all. The changes are
+  // dropped only once that is answered yes.
+  confirmDrop(tabs) {
+    const changed = tabs.filter((t) => t.hasChanges && t.hasChanges());
+    if (changed.length === 0) return true;
+    if (!window.confirm(t("edit_discard_confirm"))) return false;
+    changed.forEach((t) => t.dropChanges());
+    return true;
+  },
   confirmCloseAll() {
-    return this.tabs.every((t) => !t.confirmClose || t.confirmClose());
+    return this.confirmDrop(this.tabs);
   },
 
   has(id) {
@@ -1822,7 +1841,7 @@ function openTableTab(tableName, initialView) {
         if (idx === -1) return null;
         const val = row[idx];
         if (val === null || val === undefined) return quoteId(pk) + " IS NULL";
-        if (typeof val === "number") return quoteId(pk) + " = " + val;
+        if (isNumericValue(val)) return quoteId(pk) + " = " + val;
         return quoteId(pk) + " = " + sqlStringLiteral(val);
       }).filter(Boolean).join(" AND ");
     }
@@ -1840,11 +1859,11 @@ function openTableTab(tableName, initialView) {
     let infoText = "";
 
     function findEditColumns(columns) {
-      const editable = (name) => {
-        const meta = allColumns.find((c) => c.name === name);
-        return !!meta && columnEditable(meta.dataType);
-      };
-      const keyed = pkCols.length > 0 && pkCols.every((pk) => columns.includes(pk) && editable(pk));
+      const metaOf = (name) => allColumns.find((c) => c.name === name);
+      // A key is written into WHERE as text, so it must not be bytes; it may be generated.
+      const keyable = (name) => !!metaOf(name) && columnEditable(metaOf(name).dataType);
+      const editable = (name) => keyable(name) && !metaOf(name).generated;
+      const keyed = pkCols.length > 0 && pkCols.every((pk) => columns.includes(pk) && keyable(pk));
       if (!keyed) return new Set();
       return new Set(columns.map((_, i) => i).filter((i) => editable(columns[i])));
     }
@@ -1880,17 +1899,21 @@ function openTableTab(tableName, initialView) {
         changes.delete(ci);
         if (changes.size === 0) edits.delete(row);
       }
-      renderDataFooter();
+      updateEditActions();
     }
 
-    // Sets the cell to `value`; setting it back to what is stored drops the change.
+    // Sets the cell to `value`; setting it back to what is stored drops the change. An
+    // editor (a textarea) gives every line break as \n, so a stored \r\n or \r counts as
+    // the same: opening a value and leaving it must not change it.
     function setEdit(row, ci, value) {
       const stored = storedValue(row, ci);
-      const same = value === null ? stored == null : stored != null && String(stored) === value;
+      const same = value === null
+        ? stored == null
+        : stored != null && String(stored).replace(/\r\n?/g, "\n") === value.replace(/\r\n?/g, "\n");
       if (same) return dropEdit(row, ci);
       if (!edits.has(row)) edits.set(row, new Map());
       edits.get(row).set(ci, value);
-      renderDataFooter();
+      updateEditActions();
     }
 
     function editedCellCount() {
@@ -1908,9 +1931,11 @@ function openTableTab(tableName, initialView) {
       edits = new Map();
       return true;
     }
-    // Closing the tab, or every tab (switching database), asks too. The tab is filed
-    // before this builder runs.
-    tabManager.tabs.find((tab) => tab.id === tabId).confirmClose = confirmDiscard;
+    // Closing the tab, or every tab (switching database), asks too (tabManager's
+    // `confirmDrop`). The tab is filed before this builder runs.
+    const thisTab = tabManager.tabs.find((tab) => tab.id === tabId);
+    thisTab.hasChanges = () => edits.size > 0;
+    thisTab.dropChanges = () => { edits = new Map(); };
 
     function setInfoNotice(notice) {
       info.textContent = notice ? infoText + "  " + notice : infoText;
@@ -2036,7 +2061,32 @@ function openTableTab(tableName, initialView) {
       runBtn.focus();
     }
 
-    function onRowClick(columns, row) {
+    // The row detail's editor (`showRowDetailModal`'s `edit`) for `row`, whose whole values
+    // (`detailColumns`, `detail`) were just read again. Undefined when nothing can change.
+    function rowDetailEditor(row, detailColumns, detail, repaintRow) {
+      if (editColumns.size === 0) return undefined;
+      const indexes = detailColumns.map((name) => lastColumns.indexOf(name));
+      return {
+        canEdit: (i) => editColumns.has(indexes[i]),
+        initial: (i) => {
+          const pending = pendingEdit(row, indexes[i]);
+          return pending ? pending.value : detail[i];
+        },
+        apply: (values) => {
+          if (!lastRows.includes(row)) return;
+          values.forEach((value, i) => {
+            const ci = indexes[i];
+            // What was read is the stored value now (a cut-off text, whole).
+            if (!fullValues.has(row)) fullValues.set(row, new Map());
+            fullValues.get(row).set(ci, detail[i]);
+            setEdit(row, ci, value);
+          });
+          repaintRow();
+        },
+      };
+    }
+
+    function onRowClick(columns, row, repaintRow) {
       if (pkCols.length > 0) {
         const where = rowKeyWhere(row);
         if (where) {
@@ -2046,7 +2096,12 @@ function openTableTab(tableName, initialView) {
           }).join(", ");
           runQuery("SELECT " + detailCols + " FROM " + quoteTable(tableName) + " WHERE " + where + " LIMIT 1")
             .then((res) => {
-              showRowDetailModal(res.rows.length > 0 ? res.columns : columns, res.rows.length > 0 ? res.rows[0] : row);
+              if (res.rows.length === 0) return showRowDetailModal(columns, row);
+              // The view may have been read again since the click: a row no longer shown
+              // takes no changes (they could not be saved).
+              const shown = lastRows.includes(row);
+              const edit = shown && repaintRow ? rowDetailEditor(row, res.columns, res.rows[0], repaintRow) : undefined;
+              showRowDetailModal(res.columns, res.rows[0], { edit });
             })
             .catch(() => showRowDetailModal(columns, row));
           return;
@@ -2161,6 +2216,28 @@ function openTableTab(tableName, initialView) {
       }
     }
 
+    // Kept across footers and updated in place: a cell's editor commits when the press on
+    // one of them takes its focus, and a button rebuilt between the press and the release
+    // would not get the click.
+    const saveBtn = document.createElement("button");
+    saveBtn.className = "paging-btn";
+    saveBtn.addEventListener("click", openSaveReview);
+    const discardBtn = document.createElement("button");
+    discardBtn.className = "ghost paging-btn";
+    discardBtn.textContent = t('edit_discard');
+    discardBtn.addEventListener("click", () => {
+      edits = new Map();
+      renderDataTable();
+      updateEditActions();
+    });
+
+    function updateEditActions() {
+      const editedCells = editedCellCount();
+      saveBtn.innerHTML = icon('save') + t('edit_save', { n: editedCells });
+      saveBtn.classList.toggle("hidden", editedCells === 0);
+      discardBtn.classList.toggle("hidden", editedCells === 0);
+    }
+
     function renderDataFooter() {
       footerBar.innerHTML = "";
       const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
@@ -2211,23 +2288,9 @@ function openTableTab(tableName, initialView) {
 
       const actions = document.createElement("div");
       actions.className = "footer-actions";
-      const editedCells = editedCellCount();
-      if (editedCells > 0) {
-        const saveBtn = document.createElement("button");
-        saveBtn.className = "paging-btn";
-        saveBtn.innerHTML = icon('save') + t('edit_save', { n: editedCells });
-        saveBtn.addEventListener("click", openSaveReview);
-        actions.appendChild(saveBtn);
-        const discardBtn = document.createElement("button");
-        discardBtn.className = "ghost paging-btn";
-        discardBtn.textContent = t('edit_discard');
-        discardBtn.addEventListener("click", () => {
-          edits = new Map();
-          renderDataTable();
-          renderDataFooter();
-        });
-        actions.appendChild(discardBtn);
-      }
+      actions.appendChild(saveBtn);
+      actions.appendChild(discardBtn);
+      updateEditActions();
       if (hasTruncatable) {
         const truncBtn = document.createElement("button");
         truncBtn.className = "ghost truncate-btn" + (truncateMode ? " active" : "");

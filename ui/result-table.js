@@ -205,8 +205,16 @@ function imageNote(text) {
 // ── Row detail modal ──
 
 // `options.redis`: the values may be in redis-cli's escapes (`imagePreview`).
+// `options.edit` (optional) adds an edit button that turns the editable values into editors
+// (the Data view's, #171). By the index of `columns`:
+// - canEdit(i): whether the value can be changed
+// - initial(i): the value to edit (a string or number, or null for NULL)
+// - apply(values): the edited values, a Map of index → string (null for NULL), each
+//   editable column's whether changed or not
 function showRowDetailModal(columns, row, options) {
   const redis = !!(options && options.redis);
+  const edit = options && options.edit;
+  const editable = edit ? columns.map((_, i) => edit.canEdit(i)) : [];
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
 
@@ -219,6 +227,14 @@ function showRowDetailModal(columns, row, options) {
   const h3 = document.createElement("h3");
   h3.textContent = t('row_detail');
   header.appendChild(h3);
+  let editBtn = null;
+  if (editable.some(Boolean)) {
+    editBtn = document.createElement("button");
+    editBtn.className = "ghost row-detail-edit";
+    editBtn.innerHTML = icon('pencil', 14) + "<span></span>";
+    editBtn.querySelector("span").textContent = t('edit_row');
+    header.appendChild(editBtn);
+  }
   const closeBtn = document.createElement("button");
   closeBtn.className = "row-detail-close";
   closeBtn.innerHTML = icon('x');
@@ -231,7 +247,7 @@ function showRowDetailModal(columns, row, options) {
   const grid = document.createElement("div");
   grid.className = "row-detail-grid";
 
-  columns.forEach((col, i) => {
+  const valEls = columns.map((col, i) => {
     const keyEl = document.createElement("div");
     keyEl.className = "row-detail-key";
     keyEl.textContent = col;
@@ -239,8 +255,111 @@ function showRowDetailModal(columns, row, options) {
 
     const valEl = document.createElement("div");
     valEl.className = "row-detail-val";
-    const val = row[i];
+    showValue(valEl, row[i]);
+    grid.appendChild(valEl);
+    return valEl;
+  });
 
+  body.appendChild(grid);
+  box.appendChild(body);
+
+  // Shown in edit mode: apply / cancel.
+  const editActions = document.createElement("div");
+  editActions.className = "actions actions-right row-detail-actions hidden";
+  const applyBtn = document.createElement("button");
+  applyBtn.textContent = t('edit_row_apply');
+  const cancelEditBtn = document.createElement("button");
+  cancelEditBtn.className = "ghost";
+  cancelEditBtn.textContent = t('cancel');
+  editActions.appendChild(applyBtn);
+  editActions.appendChild(cancelEditBtn);
+  box.appendChild(editActions);
+
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+
+  // The editors, by column index, while in edit mode.
+  let editors = null;
+
+  function startEditing() {
+    editors = new Map();
+    columns.forEach((_, i) => {
+      if (!editable[i]) return;
+      const initial = edit.initial(i);
+      const valEl = valEls[i];
+      valEl.textContent = "";
+      valEl.className = "row-detail-val row-detail-editing";
+      const text = document.createElement("textarea");
+      text.className = "row-detail-editor";
+      text.value = initial == null ? "" : String(initial);
+      text.rows = Math.max(1, Math.min(text.value.split("\n").length, 8));
+      if (prettyJson(text.value) !== null || text.value.length > 200) text.classList.add("monospace");
+      const nullLabel = document.createElement("label");
+      nullLabel.className = "row-detail-null";
+      const nullBox = document.createElement("input");
+      nullBox.type = "checkbox";
+      nullBox.checked = initial == null;
+      text.disabled = nullBox.checked;
+      nullBox.addEventListener("change", () => {
+        text.disabled = nullBox.checked;
+        if (!nullBox.checked) text.focus();
+      });
+      nullLabel.appendChild(nullBox);
+      nullLabel.appendChild(document.createTextNode("NULL"));
+      valEl.appendChild(text);
+      valEl.appendChild(nullLabel);
+      editors.set(i, { text, nullBox });
+    });
+    editBtn.classList.add("hidden");
+    editActions.classList.remove("hidden");
+    const first = [...editors.values()].find((e) => !e.text.disabled);
+    if (first) first.text.focus();
+  }
+
+  function stopEditing() {
+    editors.forEach((_, i) => {
+      valEls[i].className = "row-detail-val";
+      showValue(valEls[i], row[i]);
+    });
+    editors = null;
+    editBtn.classList.remove("hidden");
+    editActions.classList.add("hidden");
+  }
+
+  function applyEdits() {
+    const values = new Map();
+    editors.forEach(({ text, nullBox }, i) => values.set(i, nullBox.checked ? null : text.value));
+    edit.apply(values);
+    close();
+  }
+
+  function close() {
+    overlay.remove();
+    document.removeEventListener("keydown", onKey);
+  }
+  // In edit mode, Escape leaves it (the edits go) and Ctrl+Enter applies them.
+  function onKey(e) {
+    if (e.isComposing) return;
+    if (editors && e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      applyEdits();
+    } else if (e.key === "Escape") {
+      if (editors) stopEditing();
+      else close();
+    }
+  }
+  document.addEventListener("keydown", onKey);
+  closeBtn.addEventListener("click", close);
+  if (editBtn) editBtn.addEventListener("click", startEditing);
+  applyBtn.addEventListener("click", applyEdits);
+  cancelEditBtn.addEventListener("click", stopEditing);
+  // A click outside closes the modal, but not while editing (the edits would go).
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay && !editors) close();
+  });
+
+  function showValue(valEl, val) {
+    valEl.textContent = "";
     if (val === null || val === undefined) {
       valEl.classList.add("null-value");
       valEl.textContent = "NULL";
@@ -265,26 +384,7 @@ function showRowDetailModal(columns, row, options) {
         }
       }
     }
-    grid.appendChild(valEl);
-  });
-
-  body.appendChild(grid);
-  box.appendChild(body);
-  overlay.appendChild(box);
-  document.body.appendChild(overlay);
-
-  function close() {
-    overlay.remove();
-    document.removeEventListener("keydown", onKey);
   }
-  function onKey(e) {
-    if (e.key === "Escape") close();
-  }
-  document.addEventListener("keydown", onKey);
-  closeBtn.addEventListener("click", close);
-  overlay.addEventListener("click", (e) => {
-    if (e.target === overlay) close();
-  });
 }
 
 // ── renderTable utility ──
@@ -325,7 +425,8 @@ function paintCell(td, val) {
 // - menu(e, row, ci, startEdit, repaint): the cell's context menu
 // - denied(): a double click on a cell that cannot be changed
 // With `edit`, a click opens the row (`onRowClick`) a moment later, so that a double click
-// can edit the cell instead.
+// can edit the cell instead, and `onRowClick` gets a third argument: a function that
+// paints the row again after its changes are set elsewhere.
 function renderTable(columns, rows, container, onRowClick, sortState, onSortCallback, edit) {
   container.innerHTML = "";
   const scrollDiv = document.createElement("div");
@@ -480,7 +581,7 @@ function renderTable(columns, rows, container, onRowClick, sortState, onSortCall
         return;
       }
       clearTimeout(clickTimer);
-      clickTimer = setTimeout(() => onRowClick(columns, cell.row), ROW_CLICK_DELAY_MS);
+      clickTimer = setTimeout(() => onRowClick(columns, cell.row, () => repaintRow(cell.row)), ROW_CLICK_DELAY_MS);
     });
   }
   if (edit) {
@@ -498,6 +599,16 @@ function renderTable(columns, rows, container, onRowClick, sortState, onSortCall
       e.preventDefault();
       e.stopPropagation();
       edit.menu(e, row, ci, () => startEdit(td, row, ci), () => repaint(td, row, ci));
+    });
+  }
+
+  // Paints a row's cells again (its changes were set outside the table: the row detail's
+  // editor).
+  function repaintRow(row) {
+    const tr = tbody.rows[shownRows.indexOf(row)];
+    if (!tr) return;
+    columns.forEach((_, i) => {
+      if (!tr.cells[i].classList.contains("editing")) repaint(tr.cells[i], row, i);
     });
   }
 
