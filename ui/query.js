@@ -611,7 +611,7 @@ async function fetchColumnMeta(tableName) {
     "AND TABLE_NAME = " + sqlStringLiteral(tableName) + " " +
     "ORDER BY ORDINAL_POSITION"
   );
-  return res.rows.map((r) => ({ name: r[0], dataType: (r[1] || "").toLowerCase(), columnKey: r[2] || "", generated: /GENERATED/i.test(r[3] || "") }));
+  return res.rows.map((r) => ({ name: r[0], dataType: (r[1] || "").toLowerCase(), columnKey: r[2] || "", generated: /\b(VIRTUAL|STORED|PERSISTENT) GENERATED\b/i.test(r[3] || "") }));
 }
 
 const MYSQL_BLOB_TYPES = ["blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary"];
@@ -678,10 +678,17 @@ function sqlValueLiteral(value, original) {
 // Whether a value read from the server is a number: a JS number, or a SQLite integer past
 // 2^53, which Rust sends as its digits (`sqlite_client`'s `value_to_json`). Such a value is
 // written back bare: a column with no type affinity does not turn '9007199254740993' into
-// the integer, so a string literal would not match it.
+// the integer, so a string literal would not match it. A text of the same shape is told
+// apart as far as it can be: Rust's digits have no leading zero and fit in 64 bits, and
+// bare digits still match a TEXT column (its affinity turns them back into the text).
+const SQLITE_INT_MIN = -(2n ** 63n);
+const SQLITE_INT_MAX = 2n ** 63n - 1n;
 function isNumericValue(value) {
   if (typeof value === "number") return true;
-  return isSqlite() && typeof value === "string" && /^-?\d+$/.test(value) && !Number.isSafeInteger(Number(value));
+  if (!isSqlite() || typeof value !== "string" || !/^-?[1-9]\d*$/.test(value)) return false;
+  if (Number.isSafeInteger(Number(value))) return false;
+  const n = BigInt(value);
+  return n >= SQLITE_INT_MIN && n <= SQLITE_INT_MAX;
 }
 
 // A text column cut to its first 200 characters, keeping its name.
@@ -1547,6 +1554,7 @@ const tabManager = {
     }
 
     saveDrafts();
+    this.reportUnsaved();
   },
 
   removeAll() {
@@ -1562,6 +1570,7 @@ const tabManager = {
     this.activeId = null;
     // Clear in-session closed drafts on full reset
     Object.keys(closedDrafts).forEach((k) => delete closedDrafts[k]);
+    this.reportUnsaved();
   },
 
   // Whether `tabs` may go: a tab with something to lose (a Data view's unsaved changes,
@@ -1572,10 +1581,21 @@ const tabManager = {
     if (changed.length === 0) return true;
     if (!window.confirm(t("edit_discard_confirm"))) return false;
     changed.forEach((t) => t.dropChanges());
+    this.reportUnsaved();
     return true;
   },
   confirmCloseAll() {
     return this.confirmDrop(this.tabs);
+  },
+
+  // Tells Rust whether a tab holds unsaved changes, when that changes: closing the window
+  // then asks first (`query:close-requested`).
+  _unsaved: false,
+  reportUnsaved() {
+    const unsaved = this.tabs.some((t) => t.hasChanges && t.hasChanges());
+    if (unsaved === this._unsaved) return;
+    this._unsaved = unsaved;
+    safeInvoke("set_unsaved_changes", { unsaved }).catch((e) => console.warn("set_unsaved_changes failed:", e));
   },
 
   has(id) {
@@ -1929,13 +1949,17 @@ function openTableTab(tableName, initialView) {
     function confirmDiscard() {
       if (edits.size > 0 && !window.confirm(t("edit_discard_confirm"))) return false;
       edits = new Map();
+      updateEditActions();
       return true;
     }
     // Closing the tab, or every tab (switching database), asks too (tabManager's
     // `confirmDrop`). The tab is filed before this builder runs.
     const thisTab = tabManager.tabs.find((tab) => tab.id === tabId);
     thisTab.hasChanges = () => edits.size > 0;
-    thisTab.dropChanges = () => { edits = new Map(); };
+    thisTab.dropChanges = () => {
+      edits = new Map();
+      updateEditActions();
+    };
 
     function setInfoNotice(notice) {
       info.textContent = notice ? infoText + "  " + notice : infoText;
@@ -2236,6 +2260,7 @@ function openTableTab(tableName, initialView) {
       saveBtn.innerHTML = icon('save') + t('edit_save', { n: editedCells });
       saveBtn.classList.toggle("hidden", editedCells === 0);
       discardBtn.classList.toggle("hidden", editedCells === 0);
+      tabManager.reportUnsaved();
     }
 
     function renderDataFooter() {
@@ -3037,8 +3062,21 @@ tabAddBtn.addEventListener("click", () => addSqlTab());
 
 // Note: unlisten is not needed — windows use show/hide pattern, so listeners register once.
 if (eventApi && eventApi.listen) {
+  // A page loaded afresh holds no changes, whatever Rust was told before it (a reload).
+  safeInvoke("set_unsaved_changes", { unsaved: false }).catch(() => {});
+
+  // Closing the window while a Data view holds unsaved changes (#171): Rust asks here
+  // instead of closing, and closes once the changes may go.
+  eventApi.listen("query:close-requested", () => {
+    if (!tabManager.confirmCloseAll()) return;
+    safeInvoke("discard_and_close_window").catch((e) => console.warn("discard_and_close_window failed:", e));
+  });
+
   eventApi.listen("query:open", async (event) => {
     const id = event.payload || "";
+    // Another profile opened in this window takes the place of the tabs: their unsaved
+    // changes are asked about first, and kept (with the profile not opened) on a no.
+    if (!tabManager.confirmCloseAll()) return;
     if (!id) {
       resetExplorer();
       return;
@@ -3074,6 +3112,13 @@ if (eventApi && eventApi.listen) {
   eventApi.listen("query:docker-open", async (event) => {
     const info = event.payload;
     if (!info) return;
+    if (!tabManager.confirmCloseAll()) {
+      // Its tunnel was made for this open, which is not going ahead.
+      if (info.tunnel_container_id) {
+        safeInvoke("docker_stop_tunnel", { containerId: info.tunnel_container_id }).catch(() => {});
+      }
+      return;
+    }
 
     resetExplorer();
     dockerTunnelContainerId = info.tunnel_container_id || null;

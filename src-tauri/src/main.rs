@@ -3,12 +3,12 @@
 use mysql::{prelude::Queryable, OptsBuilder, Pool, PooledConn, Row, SslOpts, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 // For `write!` into a `String` (which cannot fail).
 use std::fmt::Write as _;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::menu::{
     CheckMenuItem, CheckMenuItemBuilder, Menu, MenuItem, PredefinedMenuItem, Submenu,
@@ -3075,13 +3075,21 @@ async fn apply_row_edits(
                     conn.exec_drop("SET SESSION sql_mode = ?", (lifted,))
                         .map_err(|e| format!("Failed to set sql_mode: {e}"))?;
                 }
+                // The rows each UPDATE matched, from the server's info ("Rows matched: 1
+                // Changed: 0 ..."): affected_rows counts only the rows it changed, so a
+                // row already holding the value (or one the type turned into it, '05' for
+                // 5) would read as gone, and a statement matching two rows but changing
+                // one would pass the one-row check.
                 let result = run_in_transaction(&statements, |sql| {
                     conn.query_drop(sql)
-                        .map(|()| conn.affected_rows())
+                        .map(|()| {
+                            mysql_rows_matched(&conn.info_str()).unwrap_or(conn.affected_rows())
+                        })
                         .map_err(|e| format!("Query failed: {e}"))
                 });
                 if lifted.is_some() {
-                    // Left lifted when this fails: the window's literals read right then.
+                    // Left lifted when this fails, for this session only: the pool resets
+                    // the session (COM_RESET_CONNECTION) when the connection goes back.
                     let _ = conn.exec_drop("SET SESSION sql_mode = ?", (&mode,));
                 }
                 result
@@ -3090,6 +3098,13 @@ async fn apply_row_edits(
             .map_err(|e| format!("Task error: {e}"))?
         }
     }
+}
+
+/// The rows an UPDATE matched, from MySQL's info for it ("Rows matched: 1  Changed: 1
+/// Warnings: 0"), or `None` when the info does not say.
+fn mysql_rows_matched(info: &str) -> Option<u64> {
+    let rest = info.split("Rows matched:").nth(1)?;
+    rest.split_whitespace().next()?.parse().ok()
 }
 
 /// A MySQL `sql_mode` without NO_BACKSLASH_ESCAPES, or `None` when it has none.
@@ -4022,7 +4037,9 @@ fn open_connection_window(app: AppHandle, id: String) -> Result<(), String> {
 /// Sends `<label>:<event>` (`query:open`, `redis:open`, `query:docker-open`), which only
 /// that window's page listens for, then shows the window in place of the main one. The
 /// other connection window, if open (a profile opened from the settings window), is
-/// closed first: one connection per instance.
+/// closed first: one connection per instance. If its page holds unsaved changes, it is
+/// asked to close instead (`close_connection_window`), and this open waits in
+/// `PENDING_OPEN` until that page lets the window go (`discard_and_close_window`).
 fn show_connection_window(
     app: &AppHandle,
     label: &str,
@@ -4032,6 +4049,14 @@ fn show_connection_window(
     for other in CONNECTION_WINDOWS.iter().filter(|w| **w != label) {
         if let Some(window) = app.get_webview_window(other) {
             if window.is_visible().unwrap_or(false) {
+                if has_unsaved_changes(other) {
+                    let payload = serde_json::to_value(payload)
+                        .map_err(|e| format!("Failed to keep the open: {e}"))?;
+                    close_connection_window(app, other);
+                    *PENDING_OPEN.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((label.to_owned(), event.to_owned(), payload));
+                    return Ok(());
+                }
                 let _ = window.emit(&format!("{other}:reset"), ());
                 let _ = window.hide();
             }
@@ -4585,10 +4610,73 @@ fn build_settings_menu(
 /// `Engine::window`.
 const CONNECTION_WINDOWS: [&str; 2] = [WIN_QUERY, WIN_REDIS];
 
+/// The connection windows whose page holds changes not yet saved (the query window's Data
+/// views, #171), as the page reports them (`set_unsaved_changes`).
+static UNSAVED_WINDOWS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn has_unsaved_changes(label: &str) -> bool {
+    UNSAVED_WINDOWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(label)
+}
+
+#[tauri::command]
+fn set_unsaved_changes(window: tauri::WebviewWindow, unsaved: bool) {
+    let mut windows = UNSAVED_WINDOWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if unsaved {
+        windows.insert(window.label().to_owned());
+    } else {
+        windows.remove(window.label());
+    }
+}
+
+/// Closes the calling connection window although its page holds unsaved changes: the page
+/// asked (`<label>:close-requested`) and the user let them go.
+#[tauri::command]
+fn discard_and_close_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    let label = window.label();
+    if !CONNECTION_WINDOWS.contains(&label) {
+        return Err("Not a connection window".to_owned());
+    }
+    UNSAVED_WINDOWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(label);
+    let app = window.app_handle();
+    close_connection_window(app, label);
+    let pending = PENDING_OPEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    match pending {
+        Some((label, event, payload)) => show_connection_window(app, &label, &event, payload),
+        None => Ok(()),
+    }
+}
+
+/// An open of a connection window (`show_connection_window`'s label, event and payload)
+/// waiting for the other connection window, whose page holds unsaved changes, to close.
+/// Dropped when that window is asked to close for any other reason, so that a no to this
+/// open does not come back with a later close.
+static PENDING_OPEN: Mutex<Option<(String, String, serde_json::Value)>> = Mutex::new(None);
+
 /// Closes a connection window: its page drops the connection (`<label>:reset`), the
 /// window hides, and the connections list comes back. From the window's close button
-/// and from its menu alike.
+/// and from its menu alike. A page with unsaved changes is asked instead
+/// (`<label>:close-requested`), and closes the window itself if they may go
+/// (`discard_and_close_window`).
 fn close_connection_window(app: &AppHandle, label: &str) {
+    if has_unsaved_changes(label) {
+        *PENDING_OPEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.set_focus();
+            let _ = w.emit(&format!("{label}:close-requested"), ());
+        }
+        return;
+    }
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.emit(&format!("{label}:reset"), ());
         let _ = w.hide();
@@ -5001,6 +5089,8 @@ fn main() {
             test_connection,
             run_query,
             apply_row_edits,
+            set_unsaved_changes,
+            discard_and_close_window,
             list_profiles,
             save_profile,
             delete_profile,
@@ -5153,6 +5243,19 @@ mod tests {
         assert_eq!(err, "Nothing was saved (statement 2 would change 2 rows)");
         assert_eq!(edits_values(&conn), ["a", "b", "c"]);
         assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn rows_matched_is_read_from_the_info() {
+        assert_eq!(
+            mysql_rows_matched("Rows matched: 1  Changed: 0  Warnings: 0"),
+            Some(1)
+        );
+        assert_eq!(
+            mysql_rows_matched("Rows matched: 12  Changed: 3  Warnings: 1"),
+            Some(12)
+        );
+        assert_eq!(mysql_rows_matched(""), None);
     }
 
     #[test]

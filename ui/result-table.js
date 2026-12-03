@@ -563,8 +563,10 @@ function renderTable(columns, rows, container, onRowClick, sortState, onSortCall
   // does not open its row. Told at mousedown, before the editor goes.
   let closingEditor = false;
   if (edit) {
-    tbody.addEventListener("mousedown", () => {
-      closingEditor = !!tbody.querySelector("td.editing");
+    tbody.addEventListener("mousedown", (e) => {
+      // A press in the editor itself keeps it open.
+      const editing = tbody.querySelector("td.editing");
+      closingEditor = !!editing && !editing.contains(e.target);
     });
   }
 
