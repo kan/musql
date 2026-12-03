@@ -164,11 +164,19 @@ pub fn run(conn: &Connection, sql: &str, limit: usize) -> Result<QueryResult, St
     })
 }
 
+/// The largest integer a JS number holds exactly (`Number.MAX_SAFE_INTEGER`).
+const JS_SAFE_INTEGER: i64 = (1 << 53) - 1;
+
 /// A value as the result tables show it. Text and blobs go as MySQL's bytes do: as text
-/// when they are UTF-8, else as hex (SQLite does not check that TEXT is UTF-8).
+/// when they are UTF-8, else as hex (SQLite does not check that TEXT is UTF-8). An integer
+/// a JS number would round goes as text, as MySQL's and PostgreSQL's values all do: the
+/// window writes the key of a row back into SQL (#171).
 fn value_to_json(value: ValueRef<'_>) -> serde_json::Value {
     match value {
         ValueRef::Null => serde_json::Value::Null,
+        ValueRef::Integer(v) if !(-JS_SAFE_INTEGER..=JS_SAFE_INTEGER).contains(&v) => {
+            serde_json::json!(v.to_string())
+        }
         ValueRef::Integer(v) => serde_json::json!(v),
         ValueRef::Real(v) => serde_json::json!(v),
         ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes_to_json(bytes),
@@ -304,6 +312,29 @@ mod tests {
         let result = run(&conn, "-- done", 0).unwrap();
         assert!(result.columns.is_empty());
         assert_eq!(result.affected_rows, 0);
+    }
+
+    // An integer a JS number would round comes as text, so that the window can name the
+    // row by it (#171).
+    #[test]
+    fn run_gives_large_integers_as_text() {
+        let conn = Connection::open_in_memory().unwrap();
+        let rows = run(
+            &conn,
+            "SELECT 9007199254740991, 9007199254740992, -9007199254740992, -9223372036854775808",
+            0,
+        )
+        .unwrap()
+        .rows;
+        assert_eq!(
+            rows,
+            [vec![
+                json!(9_007_199_254_740_991_i64),
+                json!("9007199254740992"),
+                json!("-9007199254740992"),
+                json!("-9223372036854775808"),
+            ]]
+        );
     }
 
     // A tab's statements run one by one but share its connection: a transaction or a temp

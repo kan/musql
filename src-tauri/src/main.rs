@@ -3,12 +3,13 @@
 use mysql::{prelude::Queryable, OptsBuilder, Pool, PooledConn, Row, SslOpts, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 // For `write!` into a `String` (which cannot fail).
 use std::fmt::Write as _;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::menu::{
     CheckMenuItem, CheckMenuItemBuilder, Menu, MenuItem, PredefinedMenuItem, Submenu,
@@ -543,6 +544,13 @@ enum RunningQueryEntry {
     Sqlite(Arc<sqlite_client::TabConnection>),
     /// Cancelled through the tab's connection's cancel token.
     Postgres(Arc<postgres_client::TabConnection>),
+    /// A save (`apply_row_edits`, `CancellableSave`): the flag stops it at the next step
+    /// (before the connection is used, between statements, before COMMIT), and the
+    /// statement running, if any, is cancelled as above.
+    Save {
+        cancelled: Arc<AtomicBool>,
+        running: Option<Box<RunningQueryEntry>>,
+    },
 }
 
 static RUNNING_QUERIES: std::sync::LazyLock<Mutex<HashMap<String, RunningQueryEntry>>> =
@@ -564,6 +572,14 @@ impl RunningQueryGuard {
             map.insert(key.clone(), entry);
         }
         Self(key)
+    }
+
+    /// Files `entry` in place of the one registered, with no moment between where the key
+    /// has nothing.
+    fn replace(&self, entry: RunningQueryEntry) {
+        if let Ok(mut map) = RUNNING_QUERIES.lock() {
+            map.insert(self.0.clone(), entry);
+        }
     }
 }
 
@@ -2856,12 +2872,9 @@ async fn run_query(
         }
         Protocol::Postgres => {
             resolve_credentials(&mut request, profile_id.as_deref()).await?;
-            // Safe to log: this fails before any statement runs, so `e` cannot contain SQL.
             let session = use_postgres_server(&cache, &request)
                 .await
-                .inspect_err(|e| {
-                    app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"))
-                })?;
+                .inspect_err(log_connect_failure)?;
             return tauri::async_runtime::spawn_blocking(move || {
                 run_postgres_query(&session, &query, limit, tab_key)
             })
@@ -2871,25 +2884,10 @@ async fn run_query(
         Protocol::Mysql | Protocol::Redis => {}
     }
 
-    // Before the credentials: resolving them can run the 1Password CLI (#132).
-    request.engine.ensure_mysql_protocol()?;
-    resolve_credentials(&mut request, profile_id.as_deref()).await?;
-
-    // Get or create pool (async — SSH tunnel creation is async)
-    // Safe to log: this fails before any statement runs, so `e` cannot contain SQL.
-    // Errors from the statement itself (below) are never logged.
-    let pool = get_or_create_pool_async(&cache, &request)
-        .await
-        .inspect_err(|e| {
-            // Throttled: a dropped connection fails every query of a tab at once.
-            app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"))
-        })?;
-
+    let pool = mysql_pool(&cache, &mut request, profile_id.as_deref()).await?;
     let db = request.mysql.database.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut conn = pool
-            .get_conn()
-            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        let mut conn = mysql_conn(&pool, db.as_deref())?;
 
         // Store connection ID + pool for cancel support (per tab)
         let _running = RunningQueryGuard::register(
@@ -2899,14 +2897,6 @@ async fn run_query(
                 pool: pool.clone(),
             },
         );
-
-        // Switch database if specified
-        if let Some(ref db) = db {
-            if !db.trim().is_empty() {
-                conn.query_drop(format!("USE {}", escape_identifier(db)))
-                    .map_err(|e| format!("Failed to switch database: {e}"))?;
-            }
-        }
 
         let mut qr = conn
             .query_iter(&query)
@@ -2946,10 +2936,7 @@ fn run_sqlite_query(
     limit: usize,
     tab_key: String,
 ) -> Result<QueryResult, String> {
-    // Safe to log: this fails before any statement runs, so `e` cannot contain SQL.
-    let tab = session.tab(&tab_key).inspect_err(|e| {
-        app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"))
-    })?;
+    let tab = session.tab(&tab_key).inspect_err(log_connect_failure)?;
     let conn = tab.lock();
     let _running =
         RunningQueryGuard::register(tab_key, RunningQueryEntry::Sqlite(Arc::clone(&tab)));
@@ -2964,17 +2951,7 @@ fn run_postgres_query(
     limit: usize,
     tab_key: String,
 ) -> Result<QueryResult, String> {
-    // The window's own queries (no tab) keep no state, so a connection the server closed
-    // is opened again quietly; a SQL tab's may have held a transaction, so the tab is told.
-    let reopen = if tab_key == running_query_key(None) {
-        postgres_client::Reopen::Quietly
-    } else {
-        postgres_client::Reopen::AfterTelling
-    };
-    // Safe to log: this fails before any statement runs, so `e` cannot contain SQL.
-    let tab = session.tab(&tab_key, reopen).inspect_err(|e| {
-        app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"))
-    })?;
+    let tab = postgres_tab(session, &tab_key)?;
     // Filed once the connection is this statement's: the window's own queries share a
     // connection (and a key), and one waiting its turn must not take the entry of the one
     // running, or drop it when it ends.
@@ -2982,6 +2959,223 @@ fn run_postgres_query(
     let _running =
         RunningQueryGuard::register(tab_key, RunningQueryEntry::Postgres(Arc::clone(&tab)));
     conn.run(query, limit)
+}
+
+/// Logs a failure to reach the database: throttled, since a dropped connection fails
+/// every query of a tab at once. Only for failures before any statement runs, which
+/// cannot contain SQL; errors from a statement itself are never logged.
+fn log_connect_failure(e: &String) {
+    app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"));
+}
+
+/// The MySQL pool of the query window, once the credentials are resolved.
+async fn mysql_pool(
+    cache: &Arc<Mutex<Option<ConnectionCache>>>,
+    request: &mut ConnectionRequest,
+    profile_id: Option<&str>,
+) -> Result<Pool, String> {
+    // Before the credentials: resolving them can run the 1Password CLI (#132).
+    request.engine.ensure_mysql_protocol()?;
+    resolve_credentials(request, profile_id).await?;
+    get_or_create_pool_async(cache, request)
+        .await
+        .inspect_err(log_connect_failure)
+}
+
+/// A connection of `pool` on `database` (none or blank: the profile's default).
+fn mysql_conn(pool: &Pool, database: Option<&str>) -> Result<PooledConn, String> {
+    let mut conn = pool
+        .get_conn()
+        .map_err(|e| format!("Failed to get connection: {e}"))?;
+    if let Some(db) = database.filter(|d| !d.trim().is_empty()) {
+        conn.query_drop(format!("USE {}", escape_identifier(db)))
+            .map_err(|e| format!("Failed to switch database: {e}"))?;
+    }
+    Ok(conn)
+}
+
+/// The PostgreSQL connection of the tab `tab_key`. The window's own queries (no tab) keep
+/// no state, so a connection the server closed is opened again quietly; a SQL tab's may
+/// have held a transaction, so the tab is told.
+fn postgres_tab(
+    session: &postgres_client::PostgresSession,
+    tab_key: &str,
+) -> Result<Arc<postgres_client::TabConnection>, String> {
+    let reopen = if tab_key == running_query_key(None) {
+        postgres_client::Reopen::Quietly
+    } else {
+        postgres_client::Reopen::AfterTelling
+    };
+    session
+        .tab(tab_key, reopen)
+        .inspect_err(log_connect_failure)
+}
+
+/// Saves the cells changed in a Data view (#171): `statements` (one UPDATE per row, which
+/// names the row by its primary key) run as one transaction, on the connection of the
+/// window's own queries. Gives the number of rows each statement changed. `cancel_query`
+/// with `tab_id` (the Data view's tab) stops the statement running, which rolls back.
+#[tauri::command]
+async fn apply_row_edits(
+    mut request: ConnectionRequest,
+    statements: Vec<String>,
+    profile_id: Option<String>,
+    tab_id: String,
+    state: tauri::State<'_, Arc<Mutex<Option<ConnectionCache>>>>,
+) -> Result<Vec<u64>, String> {
+    if statements.is_empty() {
+        return Err("Nothing to save".to_owned());
+    }
+    let cache = Arc::clone(&state);
+    let connection_key = running_query_key(None);
+    let save = CancellableSave::new(running_query_key(Some(tab_id)));
+    match request.engine.protocol()? {
+        Protocol::Sqlite => {
+            let session = use_sqlite_file(&cache, &request)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                let tab = session
+                    .tab(&connection_key)
+                    .inspect_err(log_connect_failure)?;
+                let conn = tab.lock();
+                save.running(RunningQueryEntry::Sqlite(Arc::clone(&tab)));
+                run_in_transaction(&statements, &save.cancelled, |sql| {
+                    sqlite_client::run(&conn, sql, 1).map(|r| r.affected_rows)
+                })
+            })
+            .await
+            .map_err(|e| format!("Task error: {e}"))?
+        }
+        Protocol::Postgres => {
+            resolve_credentials(&mut request, profile_id.as_deref()).await?;
+            let session = use_postgres_server(&cache, &request)
+                .await
+                .inspect_err(log_connect_failure)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                let tab = postgres_tab(&session, &connection_key)?;
+                let mut conn = tab.lock();
+                save.running(RunningQueryEntry::Postgres(Arc::clone(&tab)));
+                run_in_transaction(&statements, &save.cancelled, |sql| {
+                    conn.run(sql, 1).map(|r| r.affected_rows)
+                })
+            })
+            .await
+            .map_err(|e| format!("Task error: {e}"))?
+        }
+        Protocol::Mysql | Protocol::Redis => {
+            let pool = mysql_pool(&cache, &mut request, profile_id.as_deref()).await?;
+            let db = request.mysql.database.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                // One connection for the whole transaction: the pool lends a new one per
+                // query otherwise.
+                let mut conn = mysql_conn(&pool, db.as_deref())?;
+                save.running(RunningQueryEntry::Mysql {
+                    connection_id: conn.connection_id(),
+                    pool: pool.clone(),
+                });
+                // The rows each UPDATE matched, from the server's info ("Rows matched: 1
+                // Changed: 0 ..."): affected_rows counts only the rows it changed, so a
+                // row already holding the value (or one the type turned into it, '05' for
+                // 5) would read as gone, and a statement matching two rows but changing
+                // one would pass the one-row check. BEGIN and COMMIT have no info.
+                run_in_transaction(&statements, &save.cancelled, |sql| {
+                    conn.query_drop(sql)
+                        .map(|()| {
+                            mysql_rows_matched(&conn.info_str()).unwrap_or(conn.affected_rows())
+                        })
+                        .map_err(|e| format!("Query failed: {e}"))
+                })
+            })
+            .await
+            .map_err(|e| format!("Task error: {e}"))?
+        }
+    }
+}
+
+/// The rows an UPDATE matched, from MySQL's info for it ("Rows matched: 1  Changed: 1
+/// Warnings: 0"), or `None` when the info has no number. Read as the info's first number,
+/// not after its English label: the server words the info in its `lc_messages` language
+/// ("Datensätze gefunden: 1  Geändert: 1 ..."), with the rows matched first in each.
+fn mysql_rows_matched(info: &str) -> Option<u64> {
+    info.split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())?
+        .parse()
+        .ok()
+}
+
+/// A save filed in `RUNNING_QUERIES` (`RunningQueryEntry::Save`) from before it waits for
+/// its connection until it ends, so that `cancel_query` stops it at any point: while
+/// another query holds the connection (and waits on a lock), between its statements
+/// (where a server-side cancel would reach nothing), or in the statement running.
+struct CancellableSave {
+    cancelled: Arc<AtomicBool>,
+    guard: RunningQueryGuard,
+}
+
+impl CancellableSave {
+    fn new(key: String) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = RunningQueryGuard::register(
+            key,
+            RunningQueryEntry::Save {
+                cancelled: Arc::clone(&cancelled),
+                running: None,
+            },
+        );
+        Self { cancelled, guard }
+    }
+
+    /// Files what cancels the statements on the connection the save now holds.
+    fn running(&self, entry: RunningQueryEntry) {
+        self.guard.replace(RunningQueryEntry::Save {
+            cancelled: Arc::clone(&self.cancelled),
+            running: Some(Box::new(entry)),
+        });
+    }
+}
+
+/// Runs `statements` between BEGIN and COMMIT through `exec` (which runs one statement on
+/// one connection and gives the number of rows it changed). Rolls back, and saves nothing,
+/// when a statement fails or changes more than one row: each names one row by its key, so
+/// more means the key did not say what the window took it to. Stops the same way when
+/// `cancel` is set, checked before BEGIN, before each statement and before COMMIT.
+fn run_in_transaction(
+    statements: &[impl AsRef<str>],
+    cancel: &AtomicBool,
+    mut exec: impl FnMut(&str) -> Result<u64, String>,
+) -> Result<Vec<u64>, String> {
+    let not_cancelled = || {
+        if cancel.load(Ordering::SeqCst) {
+            Err("cancelled".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    not_cancelled().map_err(|e| format!("Nothing was saved ({e})"))?;
+    exec("BEGIN")?;
+    let changed = statements
+        .iter()
+        .enumerate()
+        .map(|(i, sql)| {
+            not_cancelled()?;
+            match exec(sql.as_ref()) {
+                Ok(n) if n <= 1 => Ok(n),
+                Ok(n) => Err(format!("statement {} would change {n} rows", i + 1)),
+                Err(e) => Err(format!("statement {}: {e}", i + 1)),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|changed| {
+            not_cancelled()?;
+            exec("COMMIT")
+                .map(|_| changed)
+                .map_err(|e| format!("COMMIT failed: {e}"))
+        });
+    changed.map_err(|failure| {
+        // The failure is reported whether or not the rollback goes through: a transaction
+        // left open is rolled back when the connection closes.
+        let _ = exec("ROLLBACK");
+        format!("Nothing was saved ({failure})")
+    })
 }
 
 #[tauri::command]
@@ -2992,7 +3186,14 @@ async fn cancel_query(tab_id: Option<String>) -> Result<(), String> {
         let map = RUNNING_QUERIES
             .lock()
             .map_err(|e| format!("Lock error: {e}"))?;
-        match map.get(&tab_key) {
+        let entry = match map.get(&tab_key) {
+            Some(RunningQueryEntry::Save { cancelled, running }) => {
+                cancelled.store(true, Ordering::SeqCst);
+                running.as_deref()
+            }
+            entry => entry,
+        };
+        match entry {
             Some(RunningQueryEntry::Mysql {
                 connection_id,
                 pool,
@@ -3017,7 +3218,8 @@ async fn cancel_query(tab_id: Option<String>) -> Result<(), String> {
                 let tab = Arc::clone(tab);
                 Box::new(move || tab.cancel())
             }
-            None => return Ok(()),
+            // A save inside a save is never filed.
+            Some(RunningQueryEntry::Save { .. }) | None => return Ok(()),
         }
     };
 
@@ -3872,7 +4074,9 @@ fn open_connection_window(app: AppHandle, id: String) -> Result<(), String> {
 /// Sends `<label>:<event>` (`query:open`, `redis:open`, `query:docker-open`), which only
 /// that window's page listens for, then shows the window in place of the main one. The
 /// other connection window, if open (a profile opened from the settings window), is
-/// closed first: one connection per instance.
+/// closed first: one connection per instance. If its page holds unsaved changes, it is
+/// asked to close instead (`close_connection_window`), and this open waits in
+/// `PENDING_OPEN` until that page lets the window go (`discard_and_close_window`).
 fn show_connection_window(
     app: &AppHandle,
     label: &str,
@@ -3882,6 +4086,13 @@ fn show_connection_window(
     for other in CONNECTION_WINDOWS.iter().filter(|w| **w != label) {
         if let Some(window) = app.get_webview_window(other) {
             if window.is_visible().unwrap_or(false) {
+                if has_unsaved_changes(other) {
+                    let payload = serde_json::to_value(payload)
+                        .map_err(|e| format!("Failed to keep the open: {e}"))?;
+                    close_connection_window(app, other);
+                    set_pending_open(Some((label.to_owned(), event.to_owned(), payload)));
+                    return Ok(());
+                }
                 let _ = window.emit(&format!("{other}:reset"), ());
                 let _ = window.hide();
             }
@@ -4435,10 +4646,95 @@ fn build_settings_menu(
 /// `Engine::window`.
 const CONNECTION_WINDOWS: [&str; 2] = [WIN_QUERY, WIN_REDIS];
 
+/// The connection windows whose page holds changes not yet saved (the query window's Data
+/// views, #171), as the page reports them (`set_unsaved_changes`).
+static UNSAVED_WINDOWS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn has_unsaved_changes(label: &str) -> bool {
+    UNSAVED_WINDOWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(label)
+}
+
+#[tauri::command]
+fn set_unsaved_changes(window: tauri::WebviewWindow, unsaved: bool) {
+    let mut windows = UNSAVED_WINDOWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if unsaved {
+        windows.insert(window.label().to_owned());
+    } else {
+        windows.remove(window.label());
+    }
+}
+
+/// Closes the calling connection window although its page holds unsaved changes: the page
+/// asked (`<label>:close-requested`) and the user let them go.
+#[tauri::command]
+fn discard_and_close_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    let label = window.label();
+    if !CONNECTION_WINDOWS.contains(&label) {
+        return Err("Not a connection window".to_owned());
+    }
+    UNSAVED_WINDOWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(label);
+    let app = window.app_handle();
+    close_connection_window(app, label);
+    let pending = PENDING_OPEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    match pending {
+        Some((label, event, payload)) => show_connection_window(app, &label, &event, payload),
+        None => Ok(()),
+    }
+}
+
+/// An open of a connection window (`show_connection_window`'s label, event and payload)
+/// waiting for the other connection window, whose page holds unsaved changes, to close.
+/// Dropped when that window is asked to close for any other reason, so that a no to this
+/// open does not come back with a later close.
+static PENDING_OPEN: Mutex<Option<(String, String, serde_json::Value)>> = Mutex::new(None);
+
+/// Puts `open` in `PENDING_OPEN`. An open dropped from it unopened takes its Docker
+/// tunnel with it (the socat container made for that open, `tunnel_container_id`): no
+/// page received it, so no page stops it.
+fn set_pending_open(open: Option<(String, String, serde_json::Value)>) {
+    let dropped = std::mem::replace(
+        &mut *PENDING_OPEN.lock().unwrap_or_else(PoisonError::into_inner),
+        open,
+    );
+    #[cfg(feature = "docker")]
+    if let Some(id) = dropped
+        .as_ref()
+        .and_then(|(_, _, payload)| payload.get("tunnel_container_id")?.as_str())
+    {
+        let id = id.to_owned();
+        tauri::async_runtime::spawn(async move {
+            let _ = docker_stop_tunnel(id).await;
+        });
+    }
+    #[cfg(not(feature = "docker"))]
+    drop(dropped);
+}
+
 /// Closes a connection window: its page drops the connection (`<label>:reset`), the
 /// window hides, and the connections list comes back. From the window's close button
-/// and from its menu alike.
+/// and from its menu alike. A page with unsaved changes is asked instead
+/// (`<label>:close-requested`), and closes the window itself if they may go
+/// (`discard_and_close_window`).
 fn close_connection_window(app: &AppHandle, label: &str) {
+    if has_unsaved_changes(label) {
+        set_pending_open(None);
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.set_focus();
+            let _ = w.emit(&format!("{label}:close-requested"), ());
+        }
+        return;
+    }
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.emit(&format!("{label}:reset"), ());
         let _ = w.hide();
@@ -4850,6 +5146,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             test_connection,
             run_query,
+            apply_row_edits,
+            set_unsaved_changes,
+            discard_and_close_window,
             list_profiles,
             save_profile,
             delete_profile,
@@ -4931,6 +5230,136 @@ fn writeln_fallback(message: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── run_in_transaction (#171) ──────────────────────────────────
+
+    fn edits_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, g INTEGER); INSERT INTO t VALUES (1, 'a', 0), (2, 'b', 0), (3, 'c', 1)")
+            .unwrap();
+        conn
+    }
+
+    fn edits_values(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = conn.prepare("SELECT v FROM t ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn run_edits(conn: &rusqlite::Connection, statements: &[&str]) -> Result<Vec<u64>, String> {
+        run_in_transaction(statements, &AtomicBool::new(false), |sql| {
+            sqlite_client::run(conn, sql, 1).map(|r| r.affected_rows)
+        })
+    }
+
+    #[test]
+    fn row_edits_commit_together() {
+        let conn = edits_db();
+        let changed = run_edits(
+            &conn,
+            &[
+                "UPDATE t SET v = 'x' WHERE id = 1",
+                "UPDATE t SET v = 'y' WHERE id = 9",
+            ],
+        )
+        .unwrap();
+        // A row that is gone changes nothing; the window is told.
+        assert_eq!(changed, [1, 0]);
+        assert_eq!(edits_values(&conn), ["x", "b", "c"]);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn row_edits_roll_back_when_one_fails() {
+        let conn = edits_db();
+        let err = run_edits(
+            &conn,
+            &[
+                "UPDATE t SET v = 'x' WHERE id = 1",
+                "UPDATE t SET nope = 'y' WHERE id = 2",
+            ],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Nothing was saved (statement 2:"), "{err}");
+        assert_eq!(edits_values(&conn), ["a", "b", "c"]);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn row_edits_roll_back_a_statement_that_changes_many_rows() {
+        let conn = edits_db();
+        let err = run_edits(
+            &conn,
+            &[
+                "UPDATE t SET v = 'x' WHERE id = 1",
+                "UPDATE t SET v = 'z' WHERE g = 0",
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err, "Nothing was saved (statement 2 would change 2 rows)");
+        assert_eq!(edits_values(&conn), ["a", "b", "c"]);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn rows_matched_is_read_from_the_info() {
+        assert_eq!(
+            mysql_rows_matched("Rows matched: 1  Changed: 0  Warnings: 0"),
+            Some(1)
+        );
+        assert_eq!(
+            mysql_rows_matched("Rows matched: 12  Changed: 3  Warnings: 1"),
+            Some(12)
+        );
+        assert_eq!(
+            mysql_rows_matched("Datensätze gefunden: 2  Geändert: 1  Warnungen: 0"),
+            Some(2)
+        );
+        assert_eq!(mysql_rows_matched(""), None);
+    }
+
+    #[test]
+    fn a_cancelled_save_stops_between_statements() {
+        let conn = edits_db();
+        let cancel = AtomicBool::new(false);
+        let mut ran = 0;
+        let result = run_in_transaction(
+            &[
+                "UPDATE t SET v = 'x' WHERE id = 1",
+                "UPDATE t SET v = 'y' WHERE id = 2",
+            ],
+            &cancel,
+            |sql| {
+                let n = sqlite_client::run(&conn, sql, 1).map(|r| r.affected_rows)?;
+                if sql.starts_with("UPDATE") {
+                    ran += 1;
+                    // cancel_query, between the first statement and the second.
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(n)
+            },
+        );
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(ran, 1);
+        assert_eq!(edits_values(&conn), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_save_is_cancellable_from_its_start_to_its_end() {
+        let key = "test-cancellable-save".to_owned();
+        let save = CancellableSave::new(key.clone());
+        // Waiting for its connection: cancel_query sets the flag.
+        assert!(matches!(
+            RUNNING_QUERIES.lock().unwrap().get(&key),
+            Some(RunningQueryEntry::Save { running: None, .. })
+        ));
+        tauri::async_runtime::block_on(cancel_query(Some(key.clone()))).unwrap();
+        assert!(save.cancelled.load(Ordering::SeqCst));
+        drop(save);
+        assert!(!RUNNING_QUERIES.lock().unwrap().contains_key(&key));
+    }
 
     // ── escape_identifier ──────────────────────────────────────────
 
