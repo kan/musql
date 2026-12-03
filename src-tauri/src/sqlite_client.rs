@@ -127,12 +127,12 @@ pub fn run(conn: &Connection, sql: &str, limit: usize) -> Result<QueryResult, St
         rows: Vec::new(),
         affected_rows: 0,
     };
-    let mut stmt = conn.prepare(sql).map_err(failed)?;
     // Only comments (what follows the last `;` of the editor, say): SQLite has no
-    // statement to run, and stepping it would fail as a misuse.
-    if stmt.expanded_sql().is_none() {
-        return Ok(nothing());
-    }
+    // statement to run, and rusqlite refuses to prepare it.
+    let mut stmt = match conn.prepare(sql) {
+        Err(rusqlite::Error::Empty) => return Ok(nothing()),
+        other => other.map_err(failed)?,
+    };
     if stmt.column_count() == 0 {
         let before = conn.total_changes();
         let changed = stmt.execute([]).map_err(failed)?;

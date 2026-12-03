@@ -3,9 +3,11 @@
 ## [Unreleased]
 
 ### Changed
-- 依存関係を更新（tauri-plugin-updater 2.14.1、tauri-plugin-notification 2.8.1、redis 1.8.2、rusqlite 0.42.0 ほか。#161）
+- 依存関係を更新（tauri-plugin-updater 2.14.1、tauri-plugin-notification 2.8.1、redis 1.8.2、rusqlite 0.43.0 ほか。#161）
 
 ### Security
+- curve25519-dalek 5.1.0：AVX-512 の実装でスカラー倍算の結果が誤る問題を修正（RUSTSEC-2026-0620）。SSH の鍵の処理で使う
+- cookie 0.18.3：fork したプロセスで、非公開の cookie の nonce が重複しうる問題を修正（RUSTSEC-2026-0594）
 - url 2.5.9：入れ子の `blob:` URL を処理するとスタックオーバーフローする問題を修正（RUSTSEC-2026-0592）
 - libz-sys 1.1.33：ヒープバッファオーバーフローを修正（RUSTSEC-2026-0544）
 
