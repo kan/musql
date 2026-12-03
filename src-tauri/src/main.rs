@@ -2856,12 +2856,9 @@ async fn run_query(
         }
         Protocol::Postgres => {
             resolve_credentials(&mut request, profile_id.as_deref()).await?;
-            // Safe to log: this fails before any statement runs, so `e` cannot contain SQL.
             let session = use_postgres_server(&cache, &request)
                 .await
-                .inspect_err(|e| {
-                    app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"))
-                })?;
+                .inspect_err(log_connect_failure)?;
             return tauri::async_runtime::spawn_blocking(move || {
                 run_postgres_query(&session, &query, limit, tab_key)
             })
@@ -2871,25 +2868,10 @@ async fn run_query(
         Protocol::Mysql | Protocol::Redis => {}
     }
 
-    // Before the credentials: resolving them can run the 1Password CLI (#132).
-    request.engine.ensure_mysql_protocol()?;
-    resolve_credentials(&mut request, profile_id.as_deref()).await?;
-
-    // Get or create pool (async — SSH tunnel creation is async)
-    // Safe to log: this fails before any statement runs, so `e` cannot contain SQL.
-    // Errors from the statement itself (below) are never logged.
-    let pool = get_or_create_pool_async(&cache, &request)
-        .await
-        .inspect_err(|e| {
-            // Throttled: a dropped connection fails every query of a tab at once.
-            app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"))
-        })?;
-
+    let pool = mysql_pool(&cache, &mut request, profile_id.as_deref()).await?;
     let db = request.mysql.database.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut conn = pool
-            .get_conn()
-            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        let mut conn = mysql_conn(&pool, db.as_deref())?;
 
         // Store connection ID + pool for cancel support (per tab)
         let _running = RunningQueryGuard::register(
@@ -2899,14 +2881,6 @@ async fn run_query(
                 pool: pool.clone(),
             },
         );
-
-        // Switch database if specified
-        if let Some(ref db) = db {
-            if !db.trim().is_empty() {
-                conn.query_drop(format!("USE {}", escape_identifier(db)))
-                    .map_err(|e| format!("Failed to switch database: {e}"))?;
-            }
-        }
 
         let mut qr = conn
             .query_iter(&query)
@@ -2946,10 +2920,7 @@ fn run_sqlite_query(
     limit: usize,
     tab_key: String,
 ) -> Result<QueryResult, String> {
-    // Safe to log: this fails before any statement runs, so `e` cannot contain SQL.
-    let tab = session.tab(&tab_key).inspect_err(|e| {
-        app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"))
-    })?;
+    let tab = session.tab(&tab_key).inspect_err(log_connect_failure)?;
     let conn = tab.lock();
     let _running =
         RunningQueryGuard::register(tab_key, RunningQueryEntry::Sqlite(Arc::clone(&tab)));
@@ -2964,17 +2935,7 @@ fn run_postgres_query(
     limit: usize,
     tab_key: String,
 ) -> Result<QueryResult, String> {
-    // The window's own queries (no tab) keep no state, so a connection the server closed
-    // is opened again quietly; a SQL tab's may have held a transaction, so the tab is told.
-    let reopen = if tab_key == running_query_key(None) {
-        postgres_client::Reopen::Quietly
-    } else {
-        postgres_client::Reopen::AfterTelling
-    };
-    // Safe to log: this fails before any statement runs, so `e` cannot contain SQL.
-    let tab = session.tab(&tab_key, reopen).inspect_err(|e| {
-        app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"))
-    })?;
+    let tab = postgres_tab(session, &tab_key)?;
     // Filed once the connection is this statement's: the window's own queries share a
     // connection (and a key), and one waiting its turn must not take the entry of the one
     // running, or drop it when it ends.
@@ -2982,6 +2943,195 @@ fn run_postgres_query(
     let _running =
         RunningQueryGuard::register(tab_key, RunningQueryEntry::Postgres(Arc::clone(&tab)));
     conn.run(query, limit)
+}
+
+/// Logs a failure to reach the database: throttled, since a dropped connection fails
+/// every query of a tab at once. Only for failures before any statement runs, which
+/// cannot contain SQL; errors from a statement itself are never logged.
+fn log_connect_failure(e: &String) {
+    app_log::warn_throttled(app_log::BRIEF, &format!("connection failed: {e}"));
+}
+
+/// The MySQL pool of the query window, once the credentials are resolved.
+async fn mysql_pool(
+    cache: &Arc<Mutex<Option<ConnectionCache>>>,
+    request: &mut ConnectionRequest,
+    profile_id: Option<&str>,
+) -> Result<Pool, String> {
+    // Before the credentials: resolving them can run the 1Password CLI (#132).
+    request.engine.ensure_mysql_protocol()?;
+    resolve_credentials(request, profile_id).await?;
+    get_or_create_pool_async(cache, request)
+        .await
+        .inspect_err(log_connect_failure)
+}
+
+/// A connection of `pool` on `database` (none or blank: the profile's default).
+fn mysql_conn(pool: &Pool, database: Option<&str>) -> Result<PooledConn, String> {
+    let mut conn = pool
+        .get_conn()
+        .map_err(|e| format!("Failed to get connection: {e}"))?;
+    if let Some(db) = database.filter(|d| !d.trim().is_empty()) {
+        conn.query_drop(format!("USE {}", escape_identifier(db)))
+            .map_err(|e| format!("Failed to switch database: {e}"))?;
+    }
+    Ok(conn)
+}
+
+/// The PostgreSQL connection of the tab `tab_key`. The window's own queries (no tab) keep
+/// no state, so a connection the server closed is opened again quietly; a SQL tab's may
+/// have held a transaction, so the tab is told.
+fn postgres_tab(
+    session: &postgres_client::PostgresSession,
+    tab_key: &str,
+) -> Result<Arc<postgres_client::TabConnection>, String> {
+    let reopen = if tab_key == running_query_key(None) {
+        postgres_client::Reopen::Quietly
+    } else {
+        postgres_client::Reopen::AfterTelling
+    };
+    session
+        .tab(tab_key, reopen)
+        .inspect_err(log_connect_failure)
+}
+
+/// Saves the cells changed in a Data view (#171): `statements` (one UPDATE per row, which
+/// names the row by its primary key) run as one transaction, on the connection of the
+/// window's own queries. Gives the number of rows each statement changed. `cancel_query`
+/// with `tab_id` (the Data view's tab) stops the statement running, which rolls back.
+#[tauri::command]
+async fn apply_row_edits(
+    mut request: ConnectionRequest,
+    statements: Vec<String>,
+    profile_id: Option<String>,
+    tab_id: String,
+    state: tauri::State<'_, Arc<Mutex<Option<ConnectionCache>>>>,
+) -> Result<Vec<u64>, String> {
+    if statements.is_empty() {
+        return Err("Nothing to save".to_owned());
+    }
+    let cache = Arc::clone(&state);
+    let connection_key = running_query_key(None);
+    let cancel_key = running_query_key(Some(tab_id));
+    match request.engine.protocol()? {
+        Protocol::Sqlite => {
+            let session = use_sqlite_file(&cache, &request)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                let tab = session
+                    .tab(&connection_key)
+                    .inspect_err(log_connect_failure)?;
+                let conn = tab.lock();
+                let _running = RunningQueryGuard::register(
+                    cancel_key,
+                    RunningQueryEntry::Sqlite(Arc::clone(&tab)),
+                );
+                run_in_transaction(&statements, |sql| {
+                    sqlite_client::run(&conn, sql, 1).map(|r| r.affected_rows)
+                })
+            })
+            .await
+            .map_err(|e| format!("Task error: {e}"))?
+        }
+        Protocol::Postgres => {
+            resolve_credentials(&mut request, profile_id.as_deref()).await?;
+            let session = use_postgres_server(&cache, &request)
+                .await
+                .inspect_err(log_connect_failure)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                let tab = postgres_tab(&session, &connection_key)?;
+                let mut conn = tab.lock();
+                let _running = RunningQueryGuard::register(
+                    cancel_key,
+                    RunningQueryEntry::Postgres(Arc::clone(&tab)),
+                );
+                run_in_transaction(&statements, |sql| conn.run(sql, 1).map(|r| r.affected_rows))
+            })
+            .await
+            .map_err(|e| format!("Task error: {e}"))?
+        }
+        Protocol::Mysql | Protocol::Redis => {
+            let pool = mysql_pool(&cache, &mut request, profile_id.as_deref()).await?;
+            let db = request.mysql.database.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                // One connection for the whole transaction: the pool lends a new one per
+                // query otherwise.
+                let mut conn = mysql_conn(&pool, db.as_deref())?;
+                let _running = RunningQueryGuard::register(
+                    cancel_key,
+                    RunningQueryEntry::Mysql {
+                        connection_id: conn.connection_id(),
+                        pool: pool.clone(),
+                    },
+                );
+                // The window writes a backslash doubled (`sqlStringLiteral`). Under
+                // NO_BACKSLASH_ESCAPES that would store two, so the mode is lifted for the
+                // transaction and put back after it.
+                let mode: String = conn
+                    .query_first("SELECT @@SESSION.sql_mode")
+                    .map_err(|e| format!("Failed to read sql_mode: {e}"))?
+                    .unwrap_or_default();
+                let lifted = without_no_backslash_escapes(&mode);
+                if let Some(lifted) = &lifted {
+                    conn.exec_drop("SET SESSION sql_mode = ?", (lifted,))
+                        .map_err(|e| format!("Failed to set sql_mode: {e}"))?;
+                }
+                let result = run_in_transaction(&statements, |sql| {
+                    conn.query_drop(sql)
+                        .map(|()| conn.affected_rows())
+                        .map_err(|e| format!("Query failed: {e}"))
+                });
+                if lifted.is_some() {
+                    // Left lifted when this fails: the window's literals read right then.
+                    let _ = conn.exec_drop("SET SESSION sql_mode = ?", (&mode,));
+                }
+                result
+            })
+            .await
+            .map_err(|e| format!("Task error: {e}"))?
+        }
+    }
+}
+
+/// A MySQL `sql_mode` without NO_BACKSLASH_ESCAPES, or `None` when it has none.
+fn without_no_backslash_escapes(mode: &str) -> Option<String> {
+    let modes: Vec<&str> = mode.split(',').filter(|m| !m.is_empty()).collect();
+    let kept: Vec<&str> = modes
+        .iter()
+        .copied()
+        .filter(|m| !m.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
+        .collect();
+    (kept.len() != modes.len()).then(|| kept.join(","))
+}
+
+/// Runs `statements` between BEGIN and COMMIT through `exec` (which runs one statement on
+/// one connection and gives the number of rows it changed). Rolls back, and saves nothing,
+/// when a statement fails or changes more than one row: each names one row by its key, so
+/// more means the key did not say what the window took it to.
+fn run_in_transaction(
+    statements: &[impl AsRef<str>],
+    mut exec: impl FnMut(&str) -> Result<u64, String>,
+) -> Result<Vec<u64>, String> {
+    exec("BEGIN")?;
+    let changed = statements
+        .iter()
+        .enumerate()
+        .map(|(i, sql)| match exec(sql.as_ref()) {
+            Ok(n) if n <= 1 => Ok(n),
+            Ok(n) => Err(format!("statement {} would change {n} rows", i + 1)),
+            Err(e) => Err(format!("statement {}: {e}", i + 1)),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|changed| {
+            exec("COMMIT")
+                .map(|_| changed)
+                .map_err(|e| format!("COMMIT failed: {e}"))
+        });
+    changed.map_err(|failure| {
+        // The failure is reported whether or not the rollback goes through: a transaction
+        // left open is rolled back when the connection closes.
+        let _ = exec("ROLLBACK");
+        format!("Nothing was saved ({failure})")
+    })
 }
 
 #[tauri::command]
@@ -4850,6 +5000,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             test_connection,
             run_query,
+            apply_row_edits,
             list_profiles,
             save_profile,
             delete_profile,
@@ -4931,6 +5082,92 @@ fn writeln_fallback(message: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── run_in_transaction (#171) ──────────────────────────────────
+
+    fn edits_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, g INTEGER); INSERT INTO t VALUES (1, 'a', 0), (2, 'b', 0), (3, 'c', 1)")
+            .unwrap();
+        conn
+    }
+
+    fn edits_values(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = conn.prepare("SELECT v FROM t ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn run_edits(conn: &rusqlite::Connection, statements: &[&str]) -> Result<Vec<u64>, String> {
+        run_in_transaction(statements, |sql| {
+            sqlite_client::run(conn, sql, 1).map(|r| r.affected_rows)
+        })
+    }
+
+    #[test]
+    fn row_edits_commit_together() {
+        let conn = edits_db();
+        let changed = run_edits(
+            &conn,
+            &[
+                "UPDATE t SET v = 'x' WHERE id = 1",
+                "UPDATE t SET v = 'y' WHERE id = 9",
+            ],
+        )
+        .unwrap();
+        // A row that is gone changes nothing; the window is told.
+        assert_eq!(changed, [1, 0]);
+        assert_eq!(edits_values(&conn), ["x", "b", "c"]);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn row_edits_roll_back_when_one_fails() {
+        let conn = edits_db();
+        let err = run_edits(
+            &conn,
+            &[
+                "UPDATE t SET v = 'x' WHERE id = 1",
+                "UPDATE t SET nope = 'y' WHERE id = 2",
+            ],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Nothing was saved (statement 2:"), "{err}");
+        assert_eq!(edits_values(&conn), ["a", "b", "c"]);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn row_edits_roll_back_a_statement_that_changes_many_rows() {
+        let conn = edits_db();
+        let err = run_edits(
+            &conn,
+            &[
+                "UPDATE t SET v = 'x' WHERE id = 1",
+                "UPDATE t SET v = 'z' WHERE g = 0",
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err, "Nothing was saved (statement 2 would change 2 rows)");
+        assert_eq!(edits_values(&conn), ["a", "b", "c"]);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn no_backslash_escapes_is_lifted_alone() {
+        assert_eq!(
+            without_no_backslash_escapes("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES,ANSI_QUOTES"),
+            Some("STRICT_TRANS_TABLES,ANSI_QUOTES".to_owned())
+        );
+        assert_eq!(
+            without_no_backslash_escapes("NO_BACKSLASH_ESCAPES"),
+            Some(String::new())
+        );
+        assert_eq!(without_no_backslash_escapes("STRICT_TRANS_TABLES"), None);
+        assert_eq!(without_no_backslash_escapes(""), None);
+    }
 
     // ── escape_identifier ──────────────────────────────────────────
 

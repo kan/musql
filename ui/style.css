@@ -46,6 +46,8 @@
   /* The statement the cursor is in is marked with a bar at the left edge, not a fill
      (see .cm-statement-highlight). */
   --statement-bar: rgba(0, 97, 213, 0.55);
+  /* A Data view cell changed and not saved yet (#171). */
+  --cell-modified-bg: #fff1c2;
 }
 
 html.dark {
@@ -87,6 +89,7 @@ html.dark {
   --selection-bg: #3e507c;
   --selection-inactive-bg: #303d57;
   --statement-bar: rgba(77, 154, 255, 0.6);
+  --cell-modified-bg: #4a3f17;
 }
 
 /* Text selected outside the editor (inputs, textareas, result cells) follows the theme
@@ -2341,6 +2344,51 @@ html.dark .CodeMirror-hint-active {
 }
 .redis-help-chip {
   padding: 1px 6px;
+  font-family: "Consolas", "Cascadia Code", monospace;
+  font-size: 12px;
+}
+
+/* ── Data view cell editing (#171) ── */
+/* Ahead of the striped and hovered rows' fills, which these selectors outrank or follow. */
+.result-table tbody tr td.cell-modified,
+.result-table tbody tr:hover td.cell-modified,
+.result-table.clickable-rows tbody tr:hover td.cell-modified {
+  background: var(--cell-modified-bg);
+}
+.result-table td.editing {
+  padding: 0;
+}
+.cell-editor {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+  padding: 5px 9px;
+  border: 1px solid var(--accent);
+  border-radius: 0;
+  font: inherit;
+  color: var(--ink);
+  background: var(--input-bg);
+  resize: none;
+  white-space: pre;
+  overflow: auto;
+}
+.edit-review-box {
+  max-width: 760px;
+  width: 80vw;
+}
+.edit-review-note {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--sub);
+}
+.edit-review-warning {
+  color: var(--danger);
+}
+.edit-review-sql {
+  max-height: 45vh;
+  white-space: pre-wrap;
+  word-break: break-all;
   font-family: "Consolas", "Cascadia Code", monospace;
   font-size: 12px;
 }

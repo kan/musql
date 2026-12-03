@@ -294,7 +294,39 @@ function showRowDetailModal(columns, row, options) {
 const SORT_ASC_MARK = " " + String.fromCharCode(0x25b2);
 const SORT_DESC_MARK = " " + String.fromCharCode(0x25bc);
 
-function renderTable(columns, rows, container, onRowClick, sortState, onSortCallback) {
+// How long a click on a row waits before opening it, when a double click can edit a cell
+// instead (`edit` below).
+const ROW_CLICK_DELAY_MS = 250;
+
+// A cell's value as the tables show it.
+function paintCell(td, val) {
+  td.classList.remove("null-value");
+  td.style.textAlign = "";
+  if (val === null || val === undefined) {
+    td.classList.add("null-value");
+    td.textContent = "NULL";
+  } else if (val === "") {
+    td.classList.add("null-value");
+    td.textContent = "EMPTY";
+  } else {
+    if (typeof val === "number") {
+      td.style.textAlign = "right";
+    }
+    td.textContent = String(val);
+  }
+}
+
+// `edit` (optional) lets the cells be changed: the Data view's (#171). The table keeps no
+// changes itself; it asks and tells `edit`, which names a row by the row (array) itself:
+// - canEdit(row, ci): whether the cell can be changed
+// - pending(row, ci): undefined, or { value } (a string, or null for NULL) set for the cell
+// - begin(row, ci): the text to edit, or a Promise of it (undefined: leave the cell alone)
+// - commit(row, ci, text): the text the editor ended with, when it is not what it began with
+// - menu(e, row, ci, startEdit, repaint): the cell's context menu
+// - denied(): a double click on a cell that cannot be changed
+// With `edit`, a click opens the row (`onRowClick`) a moment later, so that a double click
+// can edit the cell instead.
+function renderTable(columns, rows, container, onRowClick, sortState, onSortCallback, edit) {
   container.innerHTML = "";
   const scrollDiv = document.createElement("div");
   scrollDiv.className = "table-scroll";
@@ -361,31 +393,124 @@ function renderTable(columns, rows, container, onRowClick, sortState, onSortCall
     return sortRowsByColumn(rows, ss.colIndex, ss.dir);
   }
 
+  let clickTimer = null;
+
+  function repaint(td, row, ci) {
+    const pending = edit ? edit.pending(row, ci) : undefined;
+    paintCell(td, pending ? pending.value : row[ci]);
+    td.classList.toggle("cell-modified", !!pending);
+  }
+
+  // The cell's editor, in place of its value: Enter (Shift+Enter for a new line) or
+  // leaving it keeps the text, Escape drops it.
+  function startEdit(td, row, ci) {
+    if (td.classList.contains("editing")) return;
+    td.classList.add("editing");
+    Promise.resolve(edit.begin(row, ci)).then((initial) => {
+      if (initial === undefined) {
+        td.classList.remove("editing");
+        return;
+      }
+      const editor = document.createElement("textarea");
+      editor.className = "cell-editor";
+      editor.value = initial;
+      editor.rows = Math.min(initial.split("\n").length, 8);
+      editor.style.minWidth = Math.max(td.clientWidth, 80) + "px";
+      td.textContent = "";
+      td.classList.remove("null-value");
+      td.appendChild(editor);
+      editor.focus();
+      editor.select();
+      let done = false;
+      const finish = (keep) => {
+        if (done) return;
+        done = true;
+        td.classList.remove("editing");
+        if (keep && editor.value !== initial) edit.commit(row, ci, editor.value);
+        repaint(td, row, ci);
+      };
+      editor.addEventListener("keydown", (e) => {
+        if (e.isComposing) return;
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          finish(true);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          finish(false);
+        }
+      });
+      editor.addEventListener("blur", () => finish(true));
+      // Clicks in the editor are not the row's.
+      editor.addEventListener("click", (e) => e.stopPropagation());
+      editor.addEventListener("dblclick", (e) => e.stopPropagation());
+    }, () => td.classList.remove("editing"));
+  }
+
+  // The rows as shown, by the index of their <tr>: the listeners on the body find a
+  // click's row here.
+  let shownRows = [];
+
+  // The cell a mouse event is on, with its row and column, or null.
+  function cellOf(e) {
+    const td = e.target.closest("td");
+    if (!td || !tbody.contains(td)) return null;
+    return { td, row: shownRows[td.parentElement.sectionRowIndex], ci: td.cellIndex };
+  }
+
+  // A click that closes a cell's editor (by taking the focus off it) only does that; it
+  // does not open its row. Told at mousedown, before the editor goes.
+  let closingEditor = false;
+  if (edit) {
+    tbody.addEventListener("mousedown", () => {
+      closingEditor = !!tbody.querySelector("td.editing");
+    });
+  }
+
+  if (onRowClick) {
+    tbody.addEventListener("click", (e) => {
+      const cell = cellOf(e);
+      if (!cell) return;
+      if (!edit) {
+        onRowClick(columns, cell.row);
+        return;
+      }
+      if (closingEditor) {
+        closingEditor = false;
+        return;
+      }
+      clearTimeout(clickTimer);
+      clickTimer = setTimeout(() => onRowClick(columns, cell.row), ROW_CLICK_DELAY_MS);
+    });
+  }
+  if (edit) {
+    tbody.addEventListener("dblclick", (e) => {
+      const cell = cellOf(e);
+      if (!cell) return;
+      clearTimeout(clickTimer);
+      if (edit.canEdit(cell.row, cell.ci)) startEdit(cell.td, cell.row, cell.ci);
+      else edit.denied();
+    });
+    tbody.addEventListener("contextmenu", (e) => {
+      const cell = cellOf(e);
+      if (!cell || !edit.canEdit(cell.row, cell.ci) || cell.td.classList.contains("editing")) return;
+      const { td, row, ci } = cell;
+      e.preventDefault();
+      e.stopPropagation();
+      edit.menu(e, row, ci, () => startEdit(td, row, ci), () => repaint(td, row, ci));
+    });
+  }
+
   function rebuildTbody() {
     tbody.innerHTML = "";
-    const sorted = getSortedRows();
-    sorted.forEach((row) => {
+    shownRows = getSortedRows();
+    shownRows.forEach((row) => {
       const tr = document.createElement("tr");
       columns.forEach((_, i) => {
         const td = document.createElement("td");
-        const val = row[i];
-        if (val === null || val === undefined) {
-          td.classList.add("null-value");
-          td.textContent = "NULL";
-        } else if (val === "") {
-          td.classList.add("null-value");
-          td.textContent = "EMPTY";
-        } else {
-          if (typeof val === "number") {
-            td.style.textAlign = "right";
-          }
-          td.textContent = String(val);
-        }
+        repaint(td, row, i);
         tr.appendChild(td);
       });
-      if (onRowClick) {
-        tr.addEventListener("click", () => onRowClick(columns, row));
-      }
       tbody.appendChild(tr);
     });
   }

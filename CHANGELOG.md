@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Data タブでセルの値を書き換えられるようにした（#171）。主キーのあるテーブルで、セルをダブルクリックして編集し、右クリックで NULL や空文字にできる。変更したセルは背景色が変わり、「変更を保存」で UPDATE 文を確認してから、1 つのトランザクションで実行する
+
 ### Changed
 - 依存関係を更新（tauri-plugin-updater 2.14.1、tauri-plugin-notification 2.8.1、redis 1.8.2、rusqlite 0.43.0 ほか。#161）
 
