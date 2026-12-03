@@ -372,11 +372,11 @@ function quoteId(name) {
 // A value as a SQL string literal. Every literal built in this file goes through here.
 //
 // The quote is doubled: `''` is one quote in either sql_mode, so nothing can end the
-// literal early. On MySQL the backslash is doubled too, because MySQL treats it as an
-// escape by default: left alone, a value ending in `\` would swallow the closing quote
-// (#123). Under NO_BACKSLASH_ESCAPES a doubled backslash is two characters, so a value
-// containing one fails to match; that is a miss, never an injection. `\'` is not used:
-// under that mode it would close the literal. SQLite has no backslash escapes at all.
+// literal early. On MySQL a value with a backslash is not quoted at all but written in hex
+// (`_utf8mb4 X'…'`): MySQL treats the backslash as an escape by default, so left alone a
+// value ending in `\` would swallow the closing quote (#123), and doubled it would be two
+// characters under NO_BACKSLASH_ESCAPES. `\'` is not used: under that mode it would close
+// the literal. SQLite has no backslash escapes at all.
 // PostgreSQL reads a backslash in '...' as itself, unless standard_conforming_strings is
 // off; E'...' reads it as an escape either way, so a value with one goes in E'...' with
 // it doubled.
@@ -388,8 +388,12 @@ function sqlStringLiteral(val) {
       prefix = "E";
       s = s.replace(/\\/g, "\\\\");
     }
-  } else if (!isSqlite()) {
-    s = s.replace(/\\/g, "\\\\");
+  } else if (!isSqlite() && s.includes("\\")) {
+    // MySQL reads a backslash in '...' as an escape unless the session's sql_mode has
+    // NO_BACKSLASH_ESCAPES, so no quoted form reads the same under both. A value with one
+    // is written as its UTF-8 bytes, which reads the same under every mode (#171).
+    const hex = Array.from(new TextEncoder().encode(s), (b) => b.toString(16).padStart(2, "0")).join("");
+    return "_utf8mb4 X'" + hex + "'";
   }
   return prefix + "'" + s.replace(/'/g, "''") + "'";
 }
@@ -1604,7 +1608,10 @@ const tabManager = {
 
   // Close a set of tabs by id. Collect ids first so index shifts during
   // closeTab don't skip any (#42).
+  // Asks once for all of them (each `closeTab` then has nothing left to ask about), and
+  // closes none when answered no.
   _closeMany(ids) {
+    if (!this.confirmDrop(this.tabs.filter((t) => ids.includes(t.id)))) return;
     ids.forEach((id) => this.closeTab(id));
   },
   closeOthers(id) {
@@ -1877,6 +1884,10 @@ function openTableTab(tableName, initialView) {
     // primary key the result holds whole.
     let editColumns = new Set();
     let infoText = "";
+    // The closers of the open save reviews, and the closer of the row detail while it is
+    // in edit mode (null otherwise).
+    const openDialogs = new Set();
+    let detailEditing = null;
 
     function findEditColumns(columns) {
       const metaOf = (name) => allColumns.find((c) => c.name === name);
@@ -1954,10 +1965,15 @@ function openTableTab(tableName, initialView) {
     }
     // Closing the tab, or every tab (switching database), asks too (tabManager's
     // `confirmDrop`). The tab is filed before this builder runs.
+    // An open save review or row-detail editor goes with the changes: left open, the
+    // review would run against whatever connection the window holds next, and the editor
+    // holds changes not yet applied (counted as unsaved, `detailEditing`).
     const thisTab = tabManager.tabs.find((tab) => tab.id === tabId);
-    thisTab.hasChanges = () => edits.size > 0;
+    thisTab.hasChanges = () => edits.size > 0 || detailEditing !== null;
     thisTab.dropChanges = () => {
       edits = new Map();
+      openDialogs.forEach((close) => close());
+      if (detailEditing) detailEditing();
       updateEditActions();
     };
 
@@ -2016,9 +2032,19 @@ function openTableTab(tableName, initialView) {
     }
 
     // Shows the statements that save the changes, and runs them once they are approved.
+    // One review at a time: a second click while the first opens (it asks the server
+    // first) would put up a second one, and the same UPDATEs could run twice.
+    let reviewOpening = false;
     async function openSaveReview() {
+      if (reviewOpening || openDialogs.size > 0) return;
       const statements = editStatements();
-      const transactional = await tableHasTransactions(tableName);
+      let transactional;
+      reviewOpening = true;
+      try {
+        transactional = await tableHasTransactions(tableName);
+      } finally {
+        reviewOpening = false;
+      }
       const overlay = document.createElement("div");
       overlay.className = "modal-overlay";
       const box = document.createElement("div");
@@ -2051,10 +2077,14 @@ function openTableTab(tableName, initialView) {
       document.body.appendChild(overlay);
 
       let running = false;
+      // The connection the statements were written for.
+      const request = requestCache;
       function close() {
         overlay.remove();
         document.removeEventListener("keydown", onKey);
+        openDialogs.delete(close);
       }
+      openDialogs.add(close);
       // While the statements run (one can wait on another session's lock), Cancel stops
       // the one running, which rolls the transaction back; the dialog then stays open.
       function cancel() {
@@ -2067,11 +2097,17 @@ function openTableTab(tableName, initialView) {
       document.addEventListener("keydown", onKey);
       cancelBtn.addEventListener("click", cancel);
       runBtn.addEventListener("click", async () => {
+        // Not if the tab or the connection has gone since (the window went to another
+        // profile): the statements would run against that one.
+        if (!tabManager.tabs.includes(thisTab) || requestCache !== request) {
+          close();
+          return;
+        }
         running = true;
         runBtn.disabled = true;
         status.textContent = t("loading");
         try {
-          const changed = await safeInvoke("apply_row_edits", { request: requestCache, statements, profileId: currentProfileId || null, tabId });
+          const changed = await safeInvoke("apply_row_edits", { request, statements, profileId: currentProfileId || null, tabId });
           close();
           const saved = changed.filter((n) => n > 0).length;
           const missing = changed.length - saved;
@@ -2106,6 +2142,10 @@ function openTableTab(tableName, initialView) {
             setEdit(row, ci, value);
           });
           repaintRow();
+        },
+        editing: (close) => {
+          detailEditing = close;
+          updateEditActions();
         },
       };
     }

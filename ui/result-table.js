@@ -211,6 +211,8 @@ function imageNote(text) {
 // - initial(i): the value to edit (a string or number, or null for NULL)
 // - apply(values): the edited values, a Map of index → string (null for NULL), each
 //   editable column's whether changed or not
+// - editing(close) (optional): edit mode began, with a function that closes the modal
+//   (its edits going), or ended (null)
 function showRowDetailModal(columns, row, options) {
   const redis = !!(options && options.redis);
   const edit = options && options.edit;
@@ -312,6 +314,7 @@ function showRowDetailModal(columns, row, options) {
     });
     editBtn.classList.add("hidden");
     editActions.classList.remove("hidden");
+    if (edit.editing) edit.editing(close);
     const first = [...editors.values()].find((e) => !e.text.disabled);
     if (first) first.text.focus();
   }
@@ -324,6 +327,7 @@ function showRowDetailModal(columns, row, options) {
     editors = null;
     editBtn.classList.remove("hidden");
     editActions.classList.add("hidden");
+    if (edit.editing) edit.editing(null);
   }
 
   function applyEdits() {
@@ -336,6 +340,10 @@ function showRowDetailModal(columns, row, options) {
   function close() {
     overlay.remove();
     document.removeEventListener("keydown", onKey);
+    if (editors) {
+      editors = null;
+      if (edit.editing) edit.editing(null);
+    }
   }
   // In edit mode, Escape leaves it (the edits go) and Ctrl+Enter applies them.
   function onKey(e) {

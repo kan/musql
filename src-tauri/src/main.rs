@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::menu::{
@@ -543,6 +544,13 @@ enum RunningQueryEntry {
     Sqlite(Arc<sqlite_client::TabConnection>),
     /// Cancelled through the tab's connection's cancel token.
     Postgres(Arc<postgres_client::TabConnection>),
+    /// A save (`apply_row_edits`, `CancellableSave`): the flag stops it at the next step
+    /// (before the connection is used, between statements, before COMMIT), and the
+    /// statement running, if any, is cancelled as above.
+    Save {
+        cancelled: Arc<AtomicBool>,
+        running: Option<Box<RunningQueryEntry>>,
+    },
 }
 
 static RUNNING_QUERIES: std::sync::LazyLock<Mutex<HashMap<String, RunningQueryEntry>>> =
@@ -564,6 +572,14 @@ impl RunningQueryGuard {
             map.insert(key.clone(), entry);
         }
         Self(key)
+    }
+
+    /// Files `entry` in place of the one registered, with no moment between where the key
+    /// has nothing.
+    fn replace(&self, entry: RunningQueryEntry) {
+        if let Ok(mut map) = RUNNING_QUERIES.lock() {
+            map.insert(self.0.clone(), entry);
+        }
     }
 }
 
@@ -3012,7 +3028,7 @@ async fn apply_row_edits(
     }
     let cache = Arc::clone(&state);
     let connection_key = running_query_key(None);
-    let cancel_key = running_query_key(Some(tab_id));
+    let save = CancellableSave::new(running_query_key(Some(tab_id)));
     match request.engine.protocol()? {
         Protocol::Sqlite => {
             let session = use_sqlite_file(&cache, &request)?;
@@ -3021,11 +3037,8 @@ async fn apply_row_edits(
                     .tab(&connection_key)
                     .inspect_err(log_connect_failure)?;
                 let conn = tab.lock();
-                let _running = RunningQueryGuard::register(
-                    cancel_key,
-                    RunningQueryEntry::Sqlite(Arc::clone(&tab)),
-                );
-                run_in_transaction(&statements, |sql| {
+                save.running(RunningQueryEntry::Sqlite(Arc::clone(&tab)));
+                run_in_transaction(&statements, &save.cancelled, |sql| {
                     sqlite_client::run(&conn, sql, 1).map(|r| r.affected_rows)
                 })
             })
@@ -3040,11 +3053,10 @@ async fn apply_row_edits(
             tauri::async_runtime::spawn_blocking(move || {
                 let tab = postgres_tab(&session, &connection_key)?;
                 let mut conn = tab.lock();
-                let _running = RunningQueryGuard::register(
-                    cancel_key,
-                    RunningQueryEntry::Postgres(Arc::clone(&tab)),
-                );
-                run_in_transaction(&statements, |sql| conn.run(sql, 1).map(|r| r.affected_rows))
+                save.running(RunningQueryEntry::Postgres(Arc::clone(&tab)));
+                run_in_transaction(&statements, &save.cancelled, |sql| {
+                    conn.run(sql, 1).map(|r| r.affected_rows)
+                })
             })
             .await
             .map_err(|e| format!("Task error: {e}"))?
@@ -3056,43 +3068,22 @@ async fn apply_row_edits(
                 // One connection for the whole transaction: the pool lends a new one per
                 // query otherwise.
                 let mut conn = mysql_conn(&pool, db.as_deref())?;
-                let _running = RunningQueryGuard::register(
-                    cancel_key,
-                    RunningQueryEntry::Mysql {
-                        connection_id: conn.connection_id(),
-                        pool: pool.clone(),
-                    },
-                );
-                // The window writes a backslash doubled (`sqlStringLiteral`). Under
-                // NO_BACKSLASH_ESCAPES that would store two, so the mode is lifted for the
-                // transaction and put back after it.
-                let mode: String = conn
-                    .query_first("SELECT @@SESSION.sql_mode")
-                    .map_err(|e| format!("Failed to read sql_mode: {e}"))?
-                    .unwrap_or_default();
-                let lifted = without_no_backslash_escapes(&mode);
-                if let Some(lifted) = &lifted {
-                    conn.exec_drop("SET SESSION sql_mode = ?", (lifted,))
-                        .map_err(|e| format!("Failed to set sql_mode: {e}"))?;
-                }
+                save.running(RunningQueryEntry::Mysql {
+                    connection_id: conn.connection_id(),
+                    pool: pool.clone(),
+                });
                 // The rows each UPDATE matched, from the server's info ("Rows matched: 1
                 // Changed: 0 ..."): affected_rows counts only the rows it changed, so a
                 // row already holding the value (or one the type turned into it, '05' for
                 // 5) would read as gone, and a statement matching two rows but changing
-                // one would pass the one-row check.
-                let result = run_in_transaction(&statements, |sql| {
+                // one would pass the one-row check. BEGIN and COMMIT have no info.
+                run_in_transaction(&statements, &save.cancelled, |sql| {
                     conn.query_drop(sql)
                         .map(|()| {
                             mysql_rows_matched(&conn.info_str()).unwrap_or(conn.affected_rows())
                         })
                         .map_err(|e| format!("Query failed: {e}"))
-                });
-                if lifted.is_some() {
-                    // Left lifted when this fails, for this session only: the pool resets
-                    // the session (COM_RESET_CONNECTION) when the connection goes back.
-                    let _ = conn.exec_drop("SET SESSION sql_mode = ?", (&mode,));
-                }
-                result
+                })
             })
             .await
             .map_err(|e| format!("Task error: {e}"))?
@@ -3101,42 +3092,80 @@ async fn apply_row_edits(
 }
 
 /// The rows an UPDATE matched, from MySQL's info for it ("Rows matched: 1  Changed: 1
-/// Warnings: 0"), or `None` when the info does not say.
+/// Warnings: 0"), or `None` when the info has no number. Read as the info's first number,
+/// not after its English label: the server words the info in its `lc_messages` language
+/// ("Datensätze gefunden: 1  Geändert: 1 ..."), with the rows matched first in each.
 fn mysql_rows_matched(info: &str) -> Option<u64> {
-    let rest = info.split("Rows matched:").nth(1)?;
-    rest.split_whitespace().next()?.parse().ok()
+    info.split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())?
+        .parse()
+        .ok()
 }
 
-/// A MySQL `sql_mode` without NO_BACKSLASH_ESCAPES, or `None` when it has none.
-fn without_no_backslash_escapes(mode: &str) -> Option<String> {
-    let modes: Vec<&str> = mode.split(',').filter(|m| !m.is_empty()).collect();
-    let kept: Vec<&str> = modes
-        .iter()
-        .copied()
-        .filter(|m| !m.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
-        .collect();
-    (kept.len() != modes.len()).then(|| kept.join(","))
+/// A save filed in `RUNNING_QUERIES` (`RunningQueryEntry::Save`) from before it waits for
+/// its connection until it ends, so that `cancel_query` stops it at any point: while
+/// another query holds the connection (and waits on a lock), between its statements
+/// (where a server-side cancel would reach nothing), or in the statement running.
+struct CancellableSave {
+    cancelled: Arc<AtomicBool>,
+    guard: RunningQueryGuard,
+}
+
+impl CancellableSave {
+    fn new(key: String) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = RunningQueryGuard::register(
+            key,
+            RunningQueryEntry::Save {
+                cancelled: Arc::clone(&cancelled),
+                running: None,
+            },
+        );
+        Self { cancelled, guard }
+    }
+
+    /// Files what cancels the statements on the connection the save now holds.
+    fn running(&self, entry: RunningQueryEntry) {
+        self.guard.replace(RunningQueryEntry::Save {
+            cancelled: Arc::clone(&self.cancelled),
+            running: Some(Box::new(entry)),
+        });
+    }
 }
 
 /// Runs `statements` between BEGIN and COMMIT through `exec` (which runs one statement on
 /// one connection and gives the number of rows it changed). Rolls back, and saves nothing,
 /// when a statement fails or changes more than one row: each names one row by its key, so
-/// more means the key did not say what the window took it to.
+/// more means the key did not say what the window took it to. Stops the same way when
+/// `cancel` is set, checked before BEGIN, before each statement and before COMMIT.
 fn run_in_transaction(
     statements: &[impl AsRef<str>],
+    cancel: &AtomicBool,
     mut exec: impl FnMut(&str) -> Result<u64, String>,
 ) -> Result<Vec<u64>, String> {
+    let not_cancelled = || {
+        if cancel.load(Ordering::SeqCst) {
+            Err("cancelled".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    not_cancelled().map_err(|e| format!("Nothing was saved ({e})"))?;
     exec("BEGIN")?;
     let changed = statements
         .iter()
         .enumerate()
-        .map(|(i, sql)| match exec(sql.as_ref()) {
-            Ok(n) if n <= 1 => Ok(n),
-            Ok(n) => Err(format!("statement {} would change {n} rows", i + 1)),
-            Err(e) => Err(format!("statement {}: {e}", i + 1)),
+        .map(|(i, sql)| {
+            not_cancelled()?;
+            match exec(sql.as_ref()) {
+                Ok(n) if n <= 1 => Ok(n),
+                Ok(n) => Err(format!("statement {} would change {n} rows", i + 1)),
+                Err(e) => Err(format!("statement {}: {e}", i + 1)),
+            }
         })
         .collect::<Result<Vec<_>, _>>()
         .and_then(|changed| {
+            not_cancelled()?;
             exec("COMMIT")
                 .map(|_| changed)
                 .map_err(|e| format!("COMMIT failed: {e}"))
@@ -3157,7 +3186,14 @@ async fn cancel_query(tab_id: Option<String>) -> Result<(), String> {
         let map = RUNNING_QUERIES
             .lock()
             .map_err(|e| format!("Lock error: {e}"))?;
-        match map.get(&tab_key) {
+        let entry = match map.get(&tab_key) {
+            Some(RunningQueryEntry::Save { cancelled, running }) => {
+                cancelled.store(true, Ordering::SeqCst);
+                running.as_deref()
+            }
+            entry => entry,
+        };
+        match entry {
             Some(RunningQueryEntry::Mysql {
                 connection_id,
                 pool,
@@ -3182,7 +3218,8 @@ async fn cancel_query(tab_id: Option<String>) -> Result<(), String> {
                 let tab = Arc::clone(tab);
                 Box::new(move || tab.cancel())
             }
-            None => return Ok(()),
+            // A save inside a save is never filed.
+            Some(RunningQueryEntry::Save { .. }) | None => return Ok(()),
         }
     };
 
@@ -4053,8 +4090,7 @@ fn show_connection_window(
                     let payload = serde_json::to_value(payload)
                         .map_err(|e| format!("Failed to keep the open: {e}"))?;
                     close_connection_window(app, other);
-                    *PENDING_OPEN.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some((label.to_owned(), event.to_owned(), payload));
+                    set_pending_open(Some((label.to_owned(), event.to_owned(), payload)));
                     return Ok(());
                 }
                 let _ = window.emit(&format!("{other}:reset"), ());
@@ -4663,6 +4699,28 @@ fn discard_and_close_window(window: tauri::WebviewWindow) -> Result<(), String> 
 /// open does not come back with a later close.
 static PENDING_OPEN: Mutex<Option<(String, String, serde_json::Value)>> = Mutex::new(None);
 
+/// Puts `open` in `PENDING_OPEN`. An open dropped from it unopened takes its Docker
+/// tunnel with it (the socat container made for that open, `tunnel_container_id`): no
+/// page received it, so no page stops it.
+fn set_pending_open(open: Option<(String, String, serde_json::Value)>) {
+    let dropped = std::mem::replace(
+        &mut *PENDING_OPEN.lock().unwrap_or_else(PoisonError::into_inner),
+        open,
+    );
+    #[cfg(feature = "docker")]
+    if let Some(id) = dropped
+        .as_ref()
+        .and_then(|(_, _, payload)| payload.get("tunnel_container_id")?.as_str())
+    {
+        let id = id.to_owned();
+        tauri::async_runtime::spawn(async move {
+            let _ = docker_stop_tunnel(id).await;
+        });
+    }
+    #[cfg(not(feature = "docker"))]
+    drop(dropped);
+}
+
 /// Closes a connection window: its page drops the connection (`<label>:reset`), the
 /// window hides, and the connections list comes back. From the window's close button
 /// and from its menu alike. A page with unsaved changes is asked instead
@@ -4670,7 +4728,7 @@ static PENDING_OPEN: Mutex<Option<(String, String, serde_json::Value)>> = Mutex:
 /// (`discard_and_close_window`).
 fn close_connection_window(app: &AppHandle, label: &str) {
     if has_unsaved_changes(label) {
-        *PENDING_OPEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        set_pending_open(None);
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.set_focus();
             let _ = w.emit(&format!("{label}:close-requested"), ());
@@ -5191,7 +5249,7 @@ mod tests {
     }
 
     fn run_edits(conn: &rusqlite::Connection, statements: &[&str]) -> Result<Vec<u64>, String> {
-        run_in_transaction(statements, |sql| {
+        run_in_transaction(statements, &AtomicBool::new(false), |sql| {
             sqlite_client::run(conn, sql, 1).map(|r| r.affected_rows)
         })
     }
@@ -5255,21 +5313,52 @@ mod tests {
             mysql_rows_matched("Rows matched: 12  Changed: 3  Warnings: 1"),
             Some(12)
         );
+        assert_eq!(
+            mysql_rows_matched("Datensätze gefunden: 2  Geändert: 1  Warnungen: 0"),
+            Some(2)
+        );
         assert_eq!(mysql_rows_matched(""), None);
     }
 
     #[test]
-    fn no_backslash_escapes_is_lifted_alone() {
-        assert_eq!(
-            without_no_backslash_escapes("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES,ANSI_QUOTES"),
-            Some("STRICT_TRANS_TABLES,ANSI_QUOTES".to_owned())
+    fn a_cancelled_save_stops_between_statements() {
+        let conn = edits_db();
+        let cancel = AtomicBool::new(false);
+        let mut ran = 0;
+        let result = run_in_transaction(
+            &[
+                "UPDATE t SET v = 'x' WHERE id = 1",
+                "UPDATE t SET v = 'y' WHERE id = 2",
+            ],
+            &cancel,
+            |sql| {
+                let n = sqlite_client::run(&conn, sql, 1).map(|r| r.affected_rows)?;
+                if sql.starts_with("UPDATE") {
+                    ran += 1;
+                    // cancel_query, between the first statement and the second.
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(n)
+            },
         );
-        assert_eq!(
-            without_no_backslash_escapes("NO_BACKSLASH_ESCAPES"),
-            Some(String::new())
-        );
-        assert_eq!(without_no_backslash_escapes("STRICT_TRANS_TABLES"), None);
-        assert_eq!(without_no_backslash_escapes(""), None);
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(ran, 1);
+        assert_eq!(edits_values(&conn), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_save_is_cancellable_from_its_start_to_its_end() {
+        let key = "test-cancellable-save".to_owned();
+        let save = CancellableSave::new(key.clone());
+        // Waiting for its connection: cancel_query sets the flag.
+        assert!(matches!(
+            RUNNING_QUERIES.lock().unwrap().get(&key),
+            Some(RunningQueryEntry::Save { running: None, .. })
+        ));
+        tauri::async_runtime::block_on(cancel_query(Some(key.clone()))).unwrap();
+        assert!(save.cancelled.load(Ordering::SeqCst));
+        drop(save);
+        assert!(!RUNNING_QUERIES.lock().unwrap().contains_key(&key));
     }
 
     // ── escape_identifier ──────────────────────────────────────────
