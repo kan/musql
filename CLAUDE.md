@@ -116,7 +116,7 @@ Windows向け MySQL クライアント。Tauri v2 + Rust backend + 静的 UI（`
    - 本文に `Closes #<番号>` を書く
    - **ラベルは issue に合わせて `enhancement`（機能）か `bug`（修正）を付ける。** tagpr は `enhancement` の付いた PR があれば次の版を minor に、無ければ patch にする
    - **タイトルは squash したコミットの件名になる**ので、今までのコミットと同じ日本語の 1 行で書く（GitHub が末尾に `(#PR 番号)` を足す）
-5. **Copilot のレビューを待ち、指摘を 1 件ずつ採否を決める**。**レビューは自動では始まらない。ユーザーが PR から手でリクエストする**ので、PR を作ったら、レビューのリクエストが要ることをユーザーに伝えてから待つ（黙って待たない）。`/code-review` と同じ扱いで、一括では反映しない
+5. **Copilot のレビューを待ち、指摘を 1 件ずつ採否を決める**。**レビューは自動では始まらない。エージェントが作った PR は、エージェントが `gh pr create` の直後に `gh pr edit <番号> --add-reviewer "@copilot"` でレビューをリクエストする**（ユーザーに頼まない）。依頼が通ったかは `gh api repos/kan/musql/issues/<番号>/timeline` の `review_requested` で確かめる（Copilot は `requested_reviewers` に出ないので、そちらが空でも失敗ではない）。`/code-review` と同じ扱いで、一括では反映しない
    - 指摘は `gh api repos/kan/musql/pulls/<番号>/comments`（行への指摘）と `gh pr view <番号> --comments`（全体のコメント）で読む
    - 採った指摘はそのブランチで直して push する。直したら `just check` を通し直す。**挙動が変わる修正なら、ユーザーの動作確認を取り直す**
    - 採らなかった指摘には、理由をその指摘への返信で書く（`gh api -X POST repos/kan/musql/pulls/<番号>/comments/<id>/replies -f body=...`）。ユーザーへの報告にも理由を添えて並べる

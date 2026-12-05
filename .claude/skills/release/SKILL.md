@@ -47,7 +47,7 @@ gh pr edit <番号> --add-label tagpr:minor
 
 Files changed が、版の表記（`tauri.conf.json` / `Cargo.toml` / `Cargo.lock`）、`ui/credits.json`、`CHANGELOG.md` の見出しとリンク（版の節の見出し、その上に戻した空の `## [Unreleased]`、末尾の `releases/tag` のリンク）だけであることを確かめる。
 
-**リリース PR にも Copilot のレビューが付く**（ルールセットの条件は PR の向き先でしか絞れないため）。差分は上の生成物だけで、コードの中身は各 PR で見てあるので、指摘は読むだけにする。版の食い違いのような生成物の誤りを指していたら、手で直さずに原因（`.tagpr` の `versionFile`、`scripts/release-prepare.mjs`、main の CHANGELOG か `Cargo.toml`）を直す PR を作る。原因が `scripts/tagpr/` の中なら、上流の kan/tagpr-scripts を直して subtree pull する。
+**リリース PR には Copilot のレビューを頼まない**（差分は上の生成物だけで、コードの中身は各 PR で見てある）。ユーザーが頼んでいてレビューが付いたときは、指摘は読むだけにする。版の食い違いのような生成物の誤りを指していたら、手で直さずに原因（`.tagpr` の `versionFile`、`scripts/release-prepare.mjs`、main の CHANGELOG か `Cargo.toml`）を直す PR を作る。原因が `scripts/tagpr/` の中なら、上流の kan/tagpr-scripts を直して subtree pull する。
 
 ## 2. CHANGELOG の節を確かめる
 
