@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-05
+
 ### Changed
 - SQL タブの「この行を実行」を「このSQLを実行」に改め、実行する文をエディタ上で背景色を付けて示すようにした（#178）。エディタに文が 1 つしかないときは、カーソルが末尾の `;` より後ろにあってもその文を実行する
 
@@ -335,6 +337,7 @@
 - アプリ内自動更新（NSIS インストーラー + Ed25519 署名）
 - GitHub Actions CI/CD（cargo check + リリースビルド）
 
+[0.13.0]: https://github.com/kan/musql/releases/tag/v0.13.0
 [0.12.0]: https://github.com/kan/musql/releases/tag/v0.12.0
 [0.11.1]: https://github.com/kan/musql/releases/tag/v0.11.1
 [0.11.0]: https://github.com/kan/musql/releases/tag/v0.11.0
