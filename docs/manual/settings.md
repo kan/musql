@@ -74,7 +74,7 @@ muSQL は、接続の失敗や内部エラーをログファイルに記録し�
 | 新規グループ | `Ctrl+Shift+N` | メイン |
 | QuickOpen（コマンドパレット） | `Ctrl+P` | クエリ |
 | 新規 SQL タブ | `Ctrl+T` | クエリ |
-| この行を実行 | `Ctrl+Enter` | クエリ（SQL タブ） |
+| このSQLを実行 | `Ctrl+Enter` | クエリ（SQL タブ） |
 | すべて実行 | `Ctrl+Shift+Enter` | クエリ（SQL タブ） |
 | SQL を整形 | `Ctrl+Shift+F` | クエリ（SQL タブ） |
 | ウィンドウ / タブを閉じる | `Ctrl+W` | クエリ |

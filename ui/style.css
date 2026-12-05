@@ -43,9 +43,8 @@
   --active-line-bg: #e8e6f4;
   --selection-bg: #bfb9ec;
   --selection-inactive-bg: #dddbe8;
-  /* The statement the cursor is in is marked with a bar at the left edge, not a fill
-     (see .cm-statement-highlight). */
-  --statement-bar: rgba(0, 97, 213, 0.55);
+  /* The statement the cursor is in: --info, translucent (see .cm-statement-highlight). */
+  --statement-bg: rgba(41, 128, 185, 0.16);
   /* A Data view cell changed and not saved yet (#171). */
   --cell-modified-bg: #fff1c2;
 }
@@ -88,7 +87,7 @@ html.dark {
   --active-line-bg: #253049;
   --selection-bg: #3e507c;
   --selection-inactive-bg: #303d57;
-  --statement-bar: rgba(77, 154, 255, 0.6);
+  --statement-bg: rgba(58, 154, 217, 0.22);
   --cell-modified-bg: #4a3f17;
 }
 
@@ -1698,13 +1697,13 @@ pre {
 }
 
 /* ── CodeMirror active statement marker ──
-   The statement the cursor is in (what Ctrl+Enter runs) gets a bar at the left edge of
-   its lines. **Not a fill** (#121): a tinted band under the cursor line and the
-   selection ate their contrast, and CodeMirror puts this class and the cursor-line
-   class on the *same* element, so two `background`s would fight (the dark theme's did,
-   and the cursor line lost). A box-shadow and a background do not collide. */
-.cm-statement-highlight {
-  box-shadow: inset 3px 0 0 var(--statement-bar);
+   The statement "Run this SQL" (Ctrl+Enter) runs is marked on its text (a markText
+   span, #178), in the "Run this SQL" button's colour. The span is drawn *above* the
+   cursor-line band and the selection, so the fill is **translucent on purpose**: an
+   opaque one would hide the selection inside the statement (#121 kept the bands
+   opaque because they lie under the text; this one lies over them). */
+.CodeMirror .cm-statement-highlight {
+  background: var(--statement-bg);
 }
 
 /* ── CodeMirror cursor line and selection (#121) ──
