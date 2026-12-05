@@ -830,7 +830,9 @@ function statementRanges(text, until) {
 }
 
 // Whether a statement (a range `statementRanges` gives) holds nothing but whitespace and
-// comments, by the same comment rules: sent alone, it fails ("Query was empty").
+// comments, by the same comment rules: sent alone, it fails ("Query was empty"). MySQL's
+// executable comments (`/*! … */`, MariaDB's `/*M! … */`, as mysqldump writes) are run
+// by the server, so they count as SQL.
 function isCommentOnly(stmt) {
   const mysql = !isPostgres() && !isSqlite();
   let i = 0;
@@ -843,6 +845,7 @@ function isCommentOnly(stmt) {
       const at = stmt.indexOf("\n", i);
       i = at === -1 ? stmt.length : at + 1;
     } else if (c === "/" && next === "*") {
+      if (mysql && /^\/\*M?!/.test(stmt.slice(i, i + 4))) return false;
       const at = stmt.indexOf("*/", i + 2);
       i = at === -1 ? stmt.length : at + 2;
     } else {
