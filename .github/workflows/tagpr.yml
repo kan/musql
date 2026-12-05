@@ -46,7 +46,7 @@ jobs:
       # credits.mjs は npm の依存を持たない。版は共通の workflow の tagpr のジョブと同じ 24 に固定する
       # （ランナーの既定の版が変わっても、一覧を作る Node が変わらないように）。キャッシュは使わない
       # （別のワークフローが書いたキャッシュを、tagpr のジョブがコミットするものに混ぜない）
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
 
