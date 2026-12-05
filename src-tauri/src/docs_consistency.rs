@@ -42,6 +42,10 @@ const EXTERNAL_NAMES: &[&str] = &[
     // The conclusion of a GitHub Actions run waiting for approval (the release pull
     // request that tagpr opens with GITHUB_TOKEN, #149).
     "action_required",
+    // GitHub's REST API: a pull request's pending reviewers, and the timeline event of a
+    // review request (how a request to Copilot is confirmed, CLAUDE.md "Git workflow").
+    "requested_reviewers",
+    "review_requested",
     // This module's own identifiers. It is left out of the corpus (its allow lists and
     // tests name things that do not exist), so the notes that describe it need these.
     "EXTERNAL_NAMES",
