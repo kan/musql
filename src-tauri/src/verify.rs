@@ -205,6 +205,40 @@ fn verify_mysql() {
             "encrypted"
         }
     );
+
+    // The count the query window shows for a statement that returns no rows (#179). A
+    // temporary table needs a database; it goes with the connection.
+    if mysql.database.is_none() {
+        println!("verify_mysql: row counts skipped (set MUSQL_VERIFY_MYSQL_DATABASE)");
+        return;
+    }
+    let mut run =
+        |sql: &str| run_mysql_statement(&mut conn, sql, 0).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    run("CREATE TEMPORARY TABLE musql_verify (id INT PRIMARY KEY, n INT)");
+    assert_eq!(
+        run("INSERT INTO musql_verify VALUES (1, 0), (2, 0), (3, 0)").affected_rows,
+        3
+    );
+    assert_eq!(
+        run("UPDATE musql_verify SET n = 1 WHERE id <= 2").affected_rows,
+        2
+    );
+    // Rows set to the value they hold are not changed, as the mysql client counts them.
+    assert_eq!(
+        run("UPDATE musql_verify SET n = 1 WHERE id <= 2").affected_rows,
+        0
+    );
+    assert_eq!(
+        run("DELETE FROM musql_verify WHERE id = 3").affected_rows,
+        1
+    );
+    let rows = run("SELECT id FROM musql_verify ORDER BY id");
+    assert_eq!(
+        (rows.columns.len(), rows.rows.len(), rows.affected_rows),
+        (1, 2, 0)
+    );
+    run("DROP TEMPORARY TABLE musql_verify");
+    println!("verify_mysql: ok, row counts of INSERT, UPDATE and DELETE");
 }
 
 /// Shows a real toast and waits for it to be clicked (#113).

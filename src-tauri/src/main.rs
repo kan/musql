@@ -2897,35 +2897,48 @@ async fn run_query(
                 pool: pool.clone(),
             },
         );
-
-        let mut qr = conn
-            .query_iter(&query)
-            .map_err(|e| format!("Query failed: {e}"))?;
-
-        let columns = qr
-            .columns()
-            .as_ref()
-            .iter()
-            .map(|c| c.name_str().to_string())
-            .collect::<Vec<_>>();
-
-        let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
-        for next_row in qr.by_ref() {
-            let row = next_row.map_err(|e| format!("Row read failed: {e}"))?;
-            rows.push(row_to_json(row));
-            if limit > 0 && rows.len() >= limit {
-                break;
-            }
-        }
-
-        Ok(QueryResult {
-            columns,
-            rows,
-            affected_rows: qr.affected_rows(),
-        })
+        run_mysql_statement(&mut conn, &query, limit)
     })
     .await
     .map_err(|e| format!("Task error: {e}"))?
+}
+
+/// Runs `query` on a MySQL connection: the rows of its first result set, up to `limit`
+/// (0 = all), or the number of rows it changed.
+fn run_mysql_statement(
+    conn: &mut PooledConn,
+    query: &str,
+    limit: usize,
+) -> Result<QueryResult, String> {
+    let mut qr = conn
+        .query_iter(query)
+        .map_err(|e| format!("Query failed: {e}"))?;
+
+    let columns = qr
+        .columns()
+        .as_ref()
+        .iter()
+        .map(|c| c.name_str().to_string())
+        .collect::<Vec<_>>();
+    // Read before the rows: `affected_rows` is the current result set's, and reading
+    // past its end (the loop below does, even with no rows) moves to the next set or to
+    // none, which gives 0 (#179).
+    let affected_rows = qr.affected_rows();
+
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    for next_row in qr.by_ref() {
+        let row = next_row.map_err(|e| format!("Row read failed: {e}"))?;
+        rows.push(row_to_json(row));
+        if limit > 0 && rows.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(QueryResult {
+        columns,
+        rows,
+        affected_rows,
+    })
 }
 
 /// Runs one statement on the connection of the tab `tab_key`, which `cancel_query` can
