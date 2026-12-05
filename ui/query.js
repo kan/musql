@@ -829,6 +829,29 @@ function statementRanges(text, until) {
   return ranges;
 }
 
+// Whether a statement (a range `statementRanges` gives) holds nothing but whitespace and
+// comments, by the same comment rules: sent alone, it fails ("Query was empty").
+function isCommentOnly(stmt) {
+  const mysql = !isPostgres() && !isSqlite();
+  let i = 0;
+  while (i < stmt.length) {
+    const c = stmt[i];
+    const next = stmt[i + 1];
+    if (/\s/.test(c)) {
+      i++;
+    } else if ((c === "-" && next === "-" && (!mysql || i + 2 >= stmt.length || /\s/.test(stmt[i + 2]))) || (c === "#" && mysql)) {
+      const at = stmt.indexOf("\n", i);
+      i = at === -1 ? stmt.length : at + 1;
+    } else if (c === "/" && next === "*") {
+      const at = stmt.indexOf("*/", i + 2);
+      i = at === -1 ? stmt.length : at + 2;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 function sqlEscapeValue(val) {
   if (val === null || val === undefined) return "NULL";
   if (typeof val === "number") return String(val);
@@ -2481,26 +2504,29 @@ function addSqlTab(initialContent, tabNum) {
       },
     });
 
-    editor.on("focus", function () { editorTouched = true; });
-    editor.on("mousedown", function () { editorTouched = true; });
+    function touchEditor() {
+      if (editorTouched) return;
+      editorTouched = true;
+      highlightCurrentStatement();
+    }
+    editor.on("focus", touchEditor);
+    editor.on("mousedown", touchEditor);
 
-    // Highlight the current SQL statement (delimited by ;)
-    let stmtHighlightLines = [];
+    // Highlight the statement "Run this SQL" (Ctrl+Enter) runs: its text itself, not the
+    // whole lines (#178). A range starts right after the previous `;`, so its lines
+    // would take in the line that `;` is on. Until the editor is touched the button runs
+    // only a lone statement (else it asks for the cursor), so nothing else is marked.
+    let stmtMark = null;
     function highlightCurrentStatement() {
-      // Clear previous highlights
-      stmtHighlightLines.forEach(function (lh) {
-        editor.removeLineClass(lh, "background", "cm-statement-highlight");
-      });
-      stmtHighlightLines = [];
-
+      if (stmtMark) stmtMark.clear();
+      stmtMark = null;
       const text = editor.getValue();
-      if (!text.trim()) return;
-      const range = statementAtCursor(text);
-      const fromLine = editor.posFromIndex(range.start).line;
-      const toLine = editor.posFromIndex(range.end).line;
-      for (let ln = fromLine; ln <= toLine; ln++) {
-        stmtHighlightLines.push(editor.addLineClass(ln, "background", "cm-statement-highlight"));
-      }
+      if (!editorTouched && runnableRanges(text).length !== 1) return;
+      const range = statementToRun(text);
+      if (!range) return;
+      stmtMark = editor.markText(editor.posFromIndex(range.start), editor.posFromIndex(range.end), {
+        className: "cm-statement-highlight",
+      });
     }
     editor.on("cursorActivity", highlightCurrentStatement);
 
@@ -2625,7 +2651,7 @@ function addSqlTab(initialContent, tabNum) {
 
     const runLineBtn = document.createElement("button");
     runLineBtn.className = "info";
-    runLineBtn.innerHTML = icon('play') + t('run_this_line');
+    runLineBtn.innerHTML = icon('play') + t('run_this_sql');
     actions.appendChild(runLineBtn);
 
     const runAllBtn = document.createElement("button");
@@ -2681,22 +2707,42 @@ function addSqlTab(initialContent, tabNum) {
       }
     }
 
-    // The range of `text` (the editor's) holding the cursor: the last one the scan, which
-    // stops there, gives.
-    function statementAtCursor(text) {
+    // A range of `text` with the whitespace at both ends left out, or null when only
+    // whitespace and comments are left.
+    function trimRange(text, range) {
+      let { start, end } = range;
+      while (start < end && /\s/.test(text[start])) start++;
+      while (end > start && /\s/.test(text[end - 1])) end--;
+      return start < end && !isCommentOnly(text.slice(start, end)) ? { start, end } : null;
+    }
+
+    // The statements of `text` (the editor's), trimmed, leaving out the empty ones.
+    function runnableRanges(text) {
+      return statementRanges(text).map((r) => trimRange(text, r)).filter(Boolean);
+    }
+
+    // The statement of `text` that "Run this SQL" runs, trimmed, or null: the one holding
+    // the cursor (the last range the scan, which stops there, gives). When the cursor is
+    // past the last `;` with only whitespace and comments after it, and the editor holds
+    // a single statement, that statement (#178).
+    function statementToRun(text) {
       const ranges = statementRanges(text, editor.indexFromPos(editor.getCursor()));
-      return ranges[ranges.length - 1];
+      const last = ranges[ranges.length - 1];
+      const atCursor = trimRange(text, last);
+      if (atCursor || last.end < text.length) return atCursor;
+      const all = runnableRanges(text);
+      return all.length === 1 ? all[0] : null;
     }
 
     function getStatementAtCursor() {
       const text = editor.getValue();
-      const range = statementAtCursor(text);
-      return text.slice(range.start, range.end).trim();
+      const range = statementToRun(text);
+      return range ? text.slice(range.start, range.end) : "";
     }
 
     function getAllStatements() {
       const text = editor.getValue();
-      return statementRanges(text).map((r) => text.slice(r.start, r.end).trim()).filter((s) => s.length > 0);
+      return runnableRanges(text).map((r) => text.slice(r.start, r.end));
     }
 
     function setExecuting(state) {
