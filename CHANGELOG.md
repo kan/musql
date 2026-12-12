@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-12
+
 ### Changed
 - 依存関係を更新（tauri 2.13.0、redis 1.8.3 ほか）
 
@@ -344,6 +346,7 @@
 - アプリ内自動更新（NSIS インストーラー + Ed25519 署名）
 - GitHub Actions CI/CD（cargo check + リリースビルド）
 
+[0.13.1]: https://github.com/kan/musql/releases/tag/v0.13.1
 [0.13.0]: https://github.com/kan/musql/releases/tag/v0.13.0
 [0.12.0]: https://github.com/kan/musql/releases/tag/v0.12.0
 [0.11.1]: https://github.com/kan/musql/releases/tag/v0.11.1
