@@ -193,8 +193,8 @@
         25,
         26
       ],
-      "url": "https://github.com/contain-rs/bit-set",
-      "version": "0.8.0"
+      "url": "https://github.com/contain-rs/bit-vec",
+      "version": "0.11.1"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -204,7 +204,7 @@
         26
       ],
       "url": "https://github.com/contain-rs/bit-vec",
-      "version": "0.8.0"
+      "version": "0.10.2"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -375,7 +375,7 @@
         2
       ],
       "url": "https://github.com/rust-lang/cargo",
-      "version": "0.1.9"
+      "version": "0.3.3"
     },
     {
       "license": "MIT",
@@ -384,7 +384,7 @@
         2
       ],
       "url": "https://github.com/oli-obk/cargo_metadata",
-      "version": "0.19.2"
+      "version": "0.23.1"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -621,7 +621,7 @@
         59
       ],
       "url": "https://github.com/servo/rust-cssparser",
-      "version": "0.37.0"
+      "version": "0.38.0"
     },
     {
       "license": "MPL-2.0",
@@ -874,7 +874,7 @@
         76
       ],
       "url": "https://github.com/niklak/dom_query",
-      "version": "0.28.0"
+      "version": "0.30.0"
     },
     {
       "license": "Apache-2.0 AND MIT",
@@ -932,7 +932,7 @@
         81
       ],
       "url": "https://github.com/RustCrypto/signatures",
-      "version": "0.17.0"
+      "version": "0.17.1"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -961,7 +961,7 @@
         83
       ],
       "url": "https://github.com/RustCrypto/traits",
-      "version": "0.14.1"
+      "version": "0.14.3"
     },
     {
       "license": "(Apache-2.0 OR MIT) AND BSD-3-Clause",
@@ -1360,7 +1360,7 @@
         112
       ],
       "url": "https://github.com/servo/html5ever",
-      "version": "0.39.0"
+      "version": "0.40.1"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -1657,7 +1657,7 @@
         137
       ],
       "url": "https://github.com/idubrov/json-patch",
-      "version": "4.2.0"
+      "version": "5.0.0"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -1667,7 +1667,7 @@
         139
       ],
       "url": "https://github.com/chanced/jsonptr",
-      "version": "0.7.1"
+      "version": "0.8.2"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -1794,7 +1794,7 @@
         112
       ],
       "url": "https://github.com/servo/html5ever",
-      "version": "0.39.0"
+      "version": "0.40.0"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -1895,7 +1895,7 @@
         160
       ],
       "url": "https://github.com/tauri-apps/muda",
-      "version": "0.20.0"
+      "version": "0.22.2"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -2085,7 +2085,7 @@
         83
       ],
       "url": "https://github.com/RustCrypto/elliptic-curves",
-      "version": "0.14.0"
+      "version": "0.14.1"
     },
     {
       "authors": [
@@ -2190,16 +2190,34 @@
     },
     {
       "license": "MIT",
+      "name": "phf",
+      "texts": [
+        176
+      ],
+      "url": "https://github.com/rust-phf/rust-phf",
+      "version": "0.14.0"
+    },
+    {
+      "license": "MIT",
       "name": "phf_generator",
       "texts": [
         176
       ],
       "url": "https://github.com/rust-phf/rust-phf",
-      "version": "0.13.1"
+      "version": "0.14.0"
     },
     {
       "license": "MIT",
       "name": "phf_macros",
+      "texts": [
+        176
+      ],
+      "url": "https://github.com/rust-phf/rust-phf",
+      "version": "0.14.0"
+    },
+    {
+      "license": "MIT",
+      "name": "phf_shared",
       "texts": [
         176
       ],
@@ -2213,7 +2231,7 @@
         176
       ],
       "url": "https://github.com/rust-phf/rust-phf",
-      "version": "0.13.1"
+      "version": "0.14.0"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -2272,7 +2290,7 @@
         179
       ],
       "url": "https://github.com/ebarnard/rust-plist/",
-      "version": "1.10.4"
+      "version": "1.10.5"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2400,7 +2418,7 @@
         2
       ],
       "url": "https://github.com/bkchr/proc-macro-crate",
-      "version": "3.4.0"
+      "version": "3.5.0"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2491,7 +2509,7 @@
         199
       ],
       "url": "https://github.com/redis-rs/redis-rs",
-      "version": "1.8.2"
+      "version": "1.8.3"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2838,7 +2856,7 @@
         171
       ],
       "url": "https://github.com/servo/stylo",
-      "version": "0.38.0"
+      "version": "0.41.0"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2908,7 +2926,7 @@
         2
       ],
       "url": "https://github.com/serde-rs/json",
-      "version": "1.0.154"
+      "version": "1.0.157"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2998,7 +3016,7 @@
         2
       ],
       "url": "https://github.com/servo/stylo",
-      "version": "0.4.3"
+      "version": "0.5.0"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -3221,7 +3239,7 @@
         234
       ],
       "url": "https://github.com/servo/string-cache",
-      "version": "0.9.0"
+      "version": "0.11.0"
     },
     {
       "license": "MIT/Apache-2.0",
@@ -3315,7 +3333,7 @@
         240
       ],
       "url": "https://github.com/tauri-apps/tao",
-      "version": "0.37.1"
+      "version": "0.38.0"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -3325,7 +3343,7 @@
         241
       ],
       "url": "https://github.com/tauri-apps/tauri",
-      "version": "2.12.7"
+      "version": "2.13.0"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -3335,7 +3353,7 @@
         241
       ],
       "url": "https://github.com/tauri-apps/tauri",
-      "version": "2.7.6"
+      "version": "2.8.0"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -3345,7 +3363,7 @@
         241
       ],
       "url": "https://github.com/tauri-apps/tauri",
-      "version": "2.7.6"
+      "version": "2.8.0"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -3410,7 +3428,7 @@
         241
       ],
       "url": "https://github.com/tauri-apps/tauri",
-      "version": "2.12.4"
+      "version": "2.13.0"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -3420,7 +3438,7 @@
         241
       ],
       "url": "https://github.com/tauri-apps/tauri",
-      "version": "2.12.5"
+      "version": "2.13.0"
     },
     {
       "license": "Apache-2.0 OR MIT",
@@ -3430,7 +3448,7 @@
         241
       ],
       "url": "https://github.com/tauri-apps/tauri",
-      "version": "2.10.4"
+      "version": "2.11.0"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -3636,16 +3654,6 @@
       "license": "MIT OR Apache-2.0",
       "name": "toml_datetime",
       "texts": [
-        52,
-        219
-      ],
-      "url": "https://github.com/toml-rs/toml",
-      "version": "0.7.5+spec-1.1.0"
-    },
-    {
-      "license": "MIT OR Apache-2.0",
-      "name": "toml_datetime",
-      "texts": [
         218,
         219
       ],
@@ -3656,11 +3664,11 @@
       "license": "MIT OR Apache-2.0",
       "name": "toml_edit",
       "texts": [
-        52,
+        218,
         219
       ],
       "url": "https://github.com/toml-rs/toml",
-      "version": "0.23.10+spec-1.0.0"
+      "version": "0.25.16+spec-1.1.0"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -3754,7 +3762,7 @@
         258
       ],
       "url": "https://github.com/tauri-apps/tray-icon",
-      "version": "0.25.1"
+      "version": "0.27.0"
     },
     {
       "license": "MIT",
@@ -3958,7 +3966,7 @@
         112
       ],
       "url": "https://github.com/servo/html5ever",
-      "version": "0.2.5"
+      "version": "0.3.0"
     },
     {
       "authors": [],
@@ -4303,15 +4311,6 @@
         280
       ],
       "url": "https://github.com/winnow-rs/winnow",
-      "version": "0.7.14"
-    },
-    {
-      "license": "MIT",
-      "name": "winnow",
-      "texts": [
-        280
-      ],
-      "url": "https://github.com/winnow-rs/winnow",
       "version": "1.0.3"
     },
     {
@@ -4342,7 +4341,7 @@
         283
       ],
       "url": "https://github.com/tauri-apps/wry",
-      "version": "0.57.0"
+      "version": "0.58.2"
     },
     {
       "license": "BSL-1.0",
