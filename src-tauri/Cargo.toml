@@ -19,7 +19,7 @@ semver = "1"
 rfd = "0.18"
 tauri = { version = "2", features = [] }
 keyring = { version = "3", features = ["windows-native"] }
-russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "rsa"] }
 tokio = { version = "1", features = ["net", "io-util", "time"] }
 # 既定の feature から zip を外す。配布する更新は .exe / .msi で、zip を展開する経路を使わない
 # （zip <9 に RUSTSEC-2026-0367〜0369 がある）
@@ -55,7 +55,7 @@ strum = { version = "0.28", features = ["derive"] }
 # TablePlus の接続設定（`Connections.plist`）の読み取り（#99、`src/tableplus.rs`）。tauri-utils 経由で
 # 既に依存ツリーにいる
 plist = "1"
-bollard = { version = "0.21", optional = true }
+bollard = { version = "0.22", optional = true }
 futures-util = { version = "0.3", optional = true }
 # WebView2 の CapturePreview でページを撮る（`screenshots` feature だけ）。tauri（wry）経由で既に
 # 依存ツリーにいるので、tauri が引く版に揃える
@@ -68,7 +68,7 @@ webview2-com = { version = "0.39", optional = true }
 # - windows はスタートメニューのショートカットに AUMID を書くのに使う。tauri が引く版と
 #   同じ 0.62 に揃えてある
 tauri-winrt-notification = "0.8"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     # パッケージ化されているか（Store 版か）の判定
     "Win32_Storage_Packaging_Appx",
