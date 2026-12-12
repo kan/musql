@@ -107,6 +107,12 @@ docker = ["bollard", "futures-util"]
 # 配布するビルドには含めない
 screenshots = ["dep:webview2-com"]
 
+# 依存クレートのデバッグ情報を落とし、debug ビルドのリンクと PDB を軽くする（#191。Windows での実測で
+# musql.pdb が 300 MB → 122 MB、増分リビルドの中央値が 11.9 秒 → 10.2 秒）。自分のコードの分は残る。
+# 依存の中をデバッガーで追うときは、一時的にこの設定を外す
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true
