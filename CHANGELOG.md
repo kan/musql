@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- 依存関係を更新（russh 0.66.1、bollard 0.22.0 ほか）
+
 ## [0.13.1] - 2026-12-12
 
 ### Changed

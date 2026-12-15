@@ -19,7 +19,27 @@ semver = "1"
 rfd = "0.18"
 tauri = { version = "2", features = [] }
 keyring = { version = "3", features = ["windows-native"] }
-russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "rsa"] }
+# 既定の feature から aws-lc-rs だけを外し、暗号は ring で動かす。0.66 から鍵交換、暗号、鍵の種類が
+# feature に分かれ、default-features = false では Ed25519 / Curve25519 / ChaCha20-Poly1305 しか
+# 残らない。コンパイルは通るまま、AES しか話さないサーバー、ECDSA の鍵、パスフレーズ付きの鍵
+# （key-encryption）が使えなくなるので、既定の一式（aws-lc-rs を除く）を並べる。russh を上げたら、
+# 既定の feature が増えていないかを `cargo info russh` で見る
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 tokio = { version = "1", features = ["net", "io-util", "time"] }
 # 既定の feature から zip を外す。配布する更新は .exe / .msi で、zip を展開する経路を使わない
 # （zip <9 に RUSTSEC-2026-0367〜0369 がある）
