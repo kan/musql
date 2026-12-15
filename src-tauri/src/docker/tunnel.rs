@@ -1,6 +1,7 @@
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{
-    CreateContainerOptions, CreateImageOptions, ListContainersOptions, StopContainerOptions,
+    CreateContainerOptions, CreateImageOptions, InspectImageOptions, ListContainersOptions,
+    StopContainerOptions,
 };
 use bollard::Docker;
 use futures_util::TryStreamExt;
@@ -22,7 +23,11 @@ static DOCKER_TUNNELS: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
 
 pub async fn ensure_socat_image(docker: &Docker) -> Result<(), String> {
     // Check if image already exists
-    if docker.inspect_image(SOCAT_IMAGE).await.is_ok() {
+    if docker
+        .inspect_image(SOCAT_IMAGE, None::<InspectImageOptions>)
+        .await
+        .is_ok()
+    {
         return Ok(());
     }
 
