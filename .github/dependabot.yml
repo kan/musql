@@ -13,6 +13,15 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 14
+    # ignore は groups より先に効く（無視した依存はグループの PR にも入らない）
+    ignore:
+      # windows は tauri（wry）が引く版に揃える（Cargo.toml のコメント）。0.x の minor を
+      # 上げると、tauri の分とは別にもう 1 つ windows クレートをビルドすることになる。
+      # tauri が上げたら、Cargo.toml と一緒に手で上げる。patch は今の版の中なので受ける
+      - dependency-name: "windows"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
     groups:
       cargo:
         patterns:
