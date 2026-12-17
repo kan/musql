@@ -51,7 +51,7 @@ Files changed が、版の表記（`tauri.conf.json` / `Cargo.toml` / `Cargo.loc
 
 ## 2. CHANGELOG の節を確かめる
 
-**この節がそのままリリースノートになる。** マージすると `draft` ジョブが `scripts/release-notes.mjs` で節を抜き出してドラフトの本文にし、`build` がそれを `latest.json` の `notes` に入れる。**`latest.json` の `notes` はタグの時点で決まり、公開後は差し替えられない**ので、マージの前に仕上げる。
+**この節がそのままリリースノートになる。** マージすると `draft` ジョブが `scripts/release-notes.mjs` で節を抜き出してドラフトの本文にし、`updater-json` ジョブ（`scripts/updater-json.mjs`）がその本文を `latest.json` の `notes` に入れる。**`latest.json` の `notes` はタグの時点で決まり、公開後は差し替えられない**ので、マージの前に仕上げる。
 
 ```bash
 git fetch origin
@@ -71,7 +71,7 @@ gh api -X POST repos/kan/musql/actions/runs/<id>/approve   # それぞれ
 gh run watch <id> --exit-status
 ```
 
-main の最新の CI と CodeQL も success であること。
+main の最新のコミットの CI が success であること。CodeQL は、main の直近の run が success であること（言語のファイルを変えないコミットには run ができないので、最新のコミットの run を探さない）。
 
 ## 4. スクリーンショットの撮り直し
 
