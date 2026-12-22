@@ -5,7 +5,9 @@ description = "MySQL client with optional SSH bastion"
 authors = ["you"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.90"
+# 依存の中でいちばん新しい要求（tauri-plugin-window-state の 1.94）に合わせる。Dependabot は
+# ここを上げないので、tauri とプラグインを上げたら見直し、README のバッジも直す
+rust-version = "1.94"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
