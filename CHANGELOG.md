@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Changed
-- 依存関係を更新（russh 0.66.1、bollard 0.22.0 ほか）
+- 依存関係を更新（tauri 2.13.1、russh 0.66.1、bollard 0.22.0、同梱の SQLite 3.55.0 ほか）
 
 ## [0.13.1] - 2026-12-12
 
