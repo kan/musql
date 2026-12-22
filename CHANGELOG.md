@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-22
+
 ### Changed
 - 依存関係を更新（tauri 2.13.1、russh 0.66.1、bollard 0.22.0、同梱の SQLite 3.55.0 ほか）
 
@@ -349,6 +351,7 @@
 - アプリ内自動更新（NSIS インストーラー + Ed25519 署名）
 - GitHub Actions CI/CD（cargo check + リリースビルド）
 
+[0.13.2]: https://github.com/kan/musql/releases/tag/v0.13.2
 [0.13.1]: https://github.com/kan/musql/releases/tag/v0.13.1
 [0.13.0]: https://github.com/kan/musql/releases/tag/v0.13.0
 [0.12.0]: https://github.com/kan/musql/releases/tag/v0.12.0
