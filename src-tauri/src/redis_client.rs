@@ -138,7 +138,13 @@ pub fn tunnel_tls(mysql: &MySqlConfig) -> Result<TunnelTls, String> {
     let host = mysql.host.trim().to_owned();
     let server_name = ServerName::try_from(host)
         .map_err(|e| format!("The host cannot be checked against a certificate: {e}"))?;
-    let config = rustls::ClientConfig::builder()
+    // rustls deprecates ring because it has no post-quantum key exchange. It stays because
+    // it is the only provider the build enables (see Cargo.toml), and the one redis uses.
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to set up TLS: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(TunnelTls {
