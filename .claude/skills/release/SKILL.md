@@ -111,7 +111,7 @@ gh run watch <run id> --exit-status
 
 **マージの run で `credits` ジョブだけが赤なら**（SPDX の取得の一時的な失敗など）、run は赤になるが、タグと Release の起動には影響しない（呼ぶジョブは `credits` が落ちても走る。マージの run はライセンス一覧を使わない）。タグが打たれ、Release の run が始まっていれば、そのまま進む。再実行しない。
 
-**マージの tagpr の run が cancelled になっていたら**（待っている間に main へ push が来ると、GitHub は古いほうを取り消す）、タグは打たれていない。**後の push の tagpr の run が、tagpr の前にその run を再実行してタグを打たせる**（kan/tagpr-scripts#4。打たせた run は tagpr を走らせずに待ち、終わったら `tagpr.yml` を起動し直す）。まずその run の結果とタグを確かめる。タグが打たれていなければ（マージの run が見つからなかった、など。run に warning が出る）、そのときだけ手で再実行する（`gh run rerun <run id>`。マージコミットをチェックアウトしてタグを打つ）。**新しいリリース PR をマージしてやり過ごさない**（打たれていない版の上に次の版を重ねることになる）。置き換えた側の run は赤になり、版だけ上がったリリース PR が draft で残ることがある。**その PR はマージしない。** タグが打たれた後、main への push で走る次の成功した run が、コメントを付けて閉じる（`scripts/tagpr/README.md` の「The tagpr workflow」）。閉じられた PR を開き直してマージしない。
+**マージの tagpr の run が落ちたか、手で取り消されて cancelled になっていたら**、タグは打たれていない。自動では再実行されないので、手で再実行する（`gh run rerun <run id>`。落ちたときは原因を直してから。マージコミットをチェックアウトしてタグを打つ）。**新しいリリース PR をマージしてやり過ごさない**（打たれていない版の上に次の版を重ねることになる）。後の push はマージの run を取り消さない（kan/tagpr-scripts#27）。後の push の run が先に走ると、その run は赤になるが、待っているマージの run がタグを打つので、赤い run は再実行しなくてよい。このとき、版だけ上がったリリース PR が draft で残ることがある。**その PR はマージしない。** タグが打たれた後、main への push で走る次の成功した run が、コメントを付けて閉じる（`scripts/tagpr/README.md` の「The tagpr workflow」）。閉じられた PR を開き直してマージしない。
 
 **タグは打たれたのに Release の run が無いとき**（annotated に打ち直すステップか、Release の起動が落ちた）は、**そのマージの tagpr の run を再実行する**（`gh run rerun <run id>`。tagpr はマージコミットに付いた既にあるタグを受け入れて、続きをもう一度走らせる）。**Release の run が既に始まっている run は再実行しない**（同じタグで Release が 2 回起動する）。30 日を過ぎて再実行できないときの手での直し方は、`scripts/tagpr/README.md` の「The tagpr workflow」にある。musql の `release.yml` は `push: tags` を持たないので、手でタグを打ち直したあとも `gh workflow run release.yml --ref vX.Y.Z` で起動する。
 

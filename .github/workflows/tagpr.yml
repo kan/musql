@@ -16,8 +16,8 @@ name: tagpr
 # - `workflow_dispatch` は作り直し用。リリース PR のラベル（`tagpr:minor`）を付け外ししたときは
 #   `tagpr-label.yml` がこれで起動する（kan/tagpr-scripts#3）。**名前と `workflow_dispatch:` を変えない**
 # - `## [Unreleased]` が空で出すものが無ければ、push の run は tagpr を走らせずに成功で終える
-#   （kan/tagpr-scripts#13）。マージの run が取り消されて打たれなかったタグは、次の run がマージの run を
-#   再実行して打たせる（kan/tagpr-scripts#4）
+#   （kan/tagpr-scripts#13）。マージの run は後の push に取り消されない。手で取り消したときは
+#   自動では再実行されないので、手で再実行する（kan/tagpr-scripts#27）
 on:
   push:
     branches: [main]
@@ -28,7 +28,7 @@ permissions:
 
 # **concurrency は付けない。** run を並べるのは共通の workflow の tagpr のジョブ（group は
 # `tagpr-scripts-release-pr`）。同じ名前の group をここにも付けると GitHub が deadlock として止め、
-# 別の名前を付けると、待っている run が置き換えられる場所が 2 つに増える
+# 別の名前を付けると、待っているマージの run が後の push の run に取り消されうる
 jobs:
   # ライセンス一覧の作り直しは `cargo metadata`（依存のソースをレジストリから取る）と SPDX の
   # 標準文の取得でネットワークに出るので、書き込みの権限を持たないこのジョブで行い、tagpr の
@@ -70,7 +70,7 @@ jobs:
     # SHA は scripts/tagpr/ に取り込んだ kan/tagpr-scripts の commit（subtree の squash のコミットにある
     # `git-subtree-split`）。**subtree pull をする PR で一緒に上げる。** 別の repo の reusable workflow は
     # actions.lock が固定しないので SHA で書き、Dependabot には上げさせない（dependabot.yml の ignore）
-    uses: kan/tagpr-scripts/.github/workflows/tagpr.yml@2c2eaccfe784316e5231ecc5d1189b6087d449ac
+    uses: kan/tagpr-scripts/.github/workflows/tagpr.yml@1565578aea2e9f1edd6c32292d782e267e46cadf
     # 共通の workflow が使える上限。GitHub は run の始めに、飛ばされるジョブの権限まで検査するので、
     # 4 つとも書く
     permissions:
